@@ -11,6 +11,7 @@ import models
 import paraview.simple as pvs
 import satellite
 import slice
+from paraview import servermanager
 from paraview.web import protocols as pv_protocols
 from wslink import register as exportRpc
 
@@ -79,7 +80,32 @@ INNER_PLANETS = ["mars", "venus", "mercury"]
 
 STORAGE_SPACE_CUTOFF_GIB = 5
 
-pvs.ImportPresets("/pvw/server/assets/cmap-WSA-Enlil.json")
+CMAP_PRESET_FILE = "/pvw/server/assets/cmap-WSA-Enlil.json"
+
+
+def import_presets(filename):
+    """
+    Import the bundled colormap presets, dropping any stale copies first.
+
+    Paraview persists imported presets in the user settings file, which lives
+    in the container's home directory and outlives a session. Importing the
+    same file again just appends another copy, and ``ApplyPreset`` resolves to
+    the *first* preset with a matching name, so without this purge an outdated
+    version of a colormap keeps getting used after the asset is updated.
+    """
+    presets = servermanager.vtkSMTransferFunctionPresets.GetInstance()
+    with open(filename) as stream:
+        names = {preset["Name"] for preset in json.load(stream)}
+
+    # Walk backwards so removing an entry doesn't shift the ones left to check
+    for index in reversed(range(presets.GetNumberOfPresets())):
+        if presets.GetPresetName(index) in names and not presets.IsPresetBuiltin(index):
+            presets.RemovePreset(index)
+
+    pvs.ImportPresets(filename)
+
+
+import_presets(CMAP_PRESET_FILE)
 
 
 class App(pv_protocols.ParaViewWebProtocol):
@@ -698,6 +724,10 @@ class App(pv_protocols.ParaViewWebProtocol):
         # If cmap_name is None, use the default version
         lut.ApplyPreset(cmap_name or DEFAULT_CMAP[name])
         lut.EnableOpacityMapping = 1
+        # ApplyPreset keeps whatever range the lookup table already had, which
+        # is a placeholder until the first colorby, so pin it to our range and
+        # spread the full colormap across the values we actually display.
+        self.update_lut(name)
 
     @exportRpc("pv.h3lioviz.set_range")
     def set_range(self, name, range):
