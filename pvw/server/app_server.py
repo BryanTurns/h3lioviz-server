@@ -12,6 +12,7 @@ from paraview.web import protocols as pv_protocols
 from wslink import schedule_callback, server
 
 from app import App
+from frames import FrameStream
 
 
 class _ImageDelivery(pv_protocols.ParaViewWebPublishImageDelivery):
@@ -191,6 +192,9 @@ class _AppServer(pv_wslink.PVServerProtocol):
         image_delivery.app = self.app
         # Register the Paraview protocols for dispatching methods
         self.registerVtkWebProtocol(self.app)
+        frame_stream = FrameStream(self.app)
+        self.app.on_change = frame_stream.changed
+        self.registerVtkWebProtocol(frame_stream)
 
 
 if __name__ == "__main__":
