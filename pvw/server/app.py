@@ -216,6 +216,8 @@ class App(pv_protocols.ParaViewWebProtocol):
         self._fieldlines_visible = INITIAL_VISIBILITY["sat_fieldlines"]
         self._inner_planets_visible = False
         self._current_lut = None
+        # Called when the client changes what the view shows (see _changed)
+        self.on_change = None
 
     @exportRpc("pv.h3lioviz.load_model")
     def load_model(self, run_id, program="enlil"):
@@ -229,6 +231,7 @@ class App(pv_protocols.ParaViewWebProtocol):
         """
         if not isinstance(run_id, str) or not RUN_ID_PATTERN.fullmatch(run_id):
             raise ValueError(f"Invalid run id: {run_id!r}")
+        self._changed()
         run_dir_name = f"pv-ready-data-{run_id}"
         data_dir = self._run_dir / run_dir_name
         if not data_dir.exists():
@@ -521,8 +524,17 @@ class App(pv_protocols.ParaViewWebProtocol):
         ):
             pvs.Delete(source)
 
+    def _changed(self):
+        """The client changed what the view shows. Unlike ParaView's RPCs,
+        the app's fire no event on the web application, so the frame stream
+        (frames.py) is told here."""
+        if self.on_change is not None:
+            self.on_change()
+
     def _remember(self, key, method, *args):
-        """Keep the client's latest call of each kind (key), in call order"""
+        """Keep the client's latest call of each kind (key), in call order;
+        every client call that changes the view goes through here"""
+        self._changed()
         self._client_calls.pop(key, None)
         self._client_calls[key] = (method, args)
 
@@ -1174,6 +1186,7 @@ class App(pv_protocols.ParaViewWebProtocol):
         plane : str
             Plane to snap to (ecliptic, meridional, initial)
         """
+        self._changed()
         if plane == "ecliptic":
             # Go up in Z
             self.view.CameraPosition = [0, 0, 7.5]
