@@ -15,13 +15,37 @@ cp /pvw/launcher/config.json /opt/launcher/config-template.json
 # environment variable, we can pass flags to pvpython.
 
 # Available environment variables:
-#   - SERVER_NAME: the server name to use for the session url 
+#   - SERVER_NAME: the server name to use for the session url
 #       Gets returned from paraview-web to tell the frontend where to connect to the websocket
-#   - PROTOCOL: the protocol to use for the session url 
+#   - PROTOCOL: the protocol to use for the session url
 #       ws -> websocket
 #       wss -> websocket secure
 #   - EXTRA_PVPYTHON_ARGS: extra arguments to pass to pvpython (comma-separated, no extra spaces)
 #       Example: "-dr,--mesa-swr"
+#   - RENDERER: the rendering backend for ParaView (cpu or gpu, default cpu)
+#       cpu -> OSMesa software rendering (no GPU needed)
+#       gpu -> EGL hardware-accelerated rendering (needs --gpus and NVIDIA drivers)
+
+# Select the rendering backend. Default to CPU (OSMesa) for backwards
+# compatibility; set RENDERER=gpu to use EGL with a GPU.
+case "${RENDERER:-cpu}" in
+  gpu)
+    export VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow
+    echo "Rendering backend: EGL (GPU)"
+    if [[ ! -e /dev/nvidia0 ]]; then
+      echo "WARNING: RENDERER=gpu but no NVIDIA GPU is visible (run with --gpus all);" \
+        "EGL will fall back to Mesa software rendering"
+    fi
+    ;;
+  cpu)
+    export VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow
+    echo "Rendering backend: OSMesa (CPU)"
+    ;;
+  *)
+    echo "Unknown RENDERER '${RENDERER}', expected 'cpu' or 'gpu'. Defaulting to cpu."
+    export VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow
+    ;;
+esac
 
 ROOT_URL="ws://localhost"  # Default root
 REPLACEMENT_ARGS=""
