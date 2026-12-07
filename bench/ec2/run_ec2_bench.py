@@ -117,6 +117,39 @@ def allowed_data_buckets(aws):
     return set()
 
 
+def check_run(aws, run_s3, volume_gib):
+    """Stop before launching anything if the run can't be read, or won't fit on the instance's disk.
+
+    Uses your own credentials, not the instance role's, so it can't prove the role can read the
+    run (the role's policy is set by ensure_resources); it does catch a missing bucket or run.
+    """
+    bucket, _, prefix = run_s3[len("s3://"):].partition("/")
+    prefix = prefix.rstrip("/") + "/"
+    try:
+        listing = aws("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix)
+    except AwsError as exc:
+        hint = ""
+        if "NoSuchBucket" in str(exc):
+            hint = "\nThe bucket does not exist; this script does not create the bucket that holds runs."
+        elif "AccessDenied" in str(exc):
+            hint = (
+                "\nThis profile cannot read it. If the bucket is in another account, its bucket policy "
+                f"must also allow the instance role {ROLE_NAME} of the account that runs the benchmark."
+            )
+        sys.exit(f"Cannot read {run_s3}: {exc}{hint}")
+    files = [o for o in listing.get("Contents", []) if not o["Key"].endswith("/")]
+    if not files:
+        sys.exit(f"No files under {run_s3}/ (is the run's folder name right? it is pv-ready-data-<id>)")
+    size = sum(o["Size"] for o in files)
+    print(f"Run: {len(files)} files, {size / 1024**3:.2f} GiB")
+    if not any(o["Key"].endswith("metadata.json") for o in files):
+        print("Warning: no metadata.json in the run; the benchmark will not know its CME times", file=sys.stderr)
+    # The root volume also holds the OS, Docker and the server image (about 8 GiB)
+    room = volume_gib - 15
+    if size / 1024**3 > room:
+        sys.exit(f"The run ({size / 1024**3:.1f} GiB) will not fit on a {volume_gib} GiB volume; raise --volume-gib")
+
+
 def ensure_resources(aws, results_bucket, data_bucket):
     """Create the results bucket, role and instance profile if missing, and let
     the role read runs from data_bucket. Safe to repeat; returns True if the
@@ -252,6 +285,7 @@ def run(args):
     region = aws.resolved_region()
     bucket = args.results_bucket or results_bucket_name(account, region)
     data_bucket = args.run_s3[len("s3://"):].split("/", 1)[0]
+    check_run(aws, args.run_s3, args.volume_gib)
     ensure_resources(aws, bucket, data_bucket)
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")

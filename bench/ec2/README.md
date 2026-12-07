@@ -21,9 +21,18 @@ The first run in an account creates what it needs, and later runs reuse it:
 | S3 bucket | `h3lioviz-bench-<account>-<region>` | job inputs, progress and results under `runs/`, which expire after 90 days; public access is blocked |
 | IAM role and instance profile | `H3liovizBenchInstance` | the instance: SSM (`AmazonSSMManagedInstanceCore`), reading runs from `s3://<runs bucket>/data/h3lioviz/`, and reading and writing the results bucket's `runs/` |
 
-The bucket that holds the runs is not created; it must already exist. Each run adds its run's
-bucket to the role's read permissions if it isn't there yet. The role's policies are in
-[`iam/`](iam/); `run_ec2_bench.py` fills in their `${...}` resources.
+The bucket that holds the runs is not created: it must already exist and contain the run's
+`pv-ready-data-<id>` folder. Before it creates or launches anything, `run` lists that folder
+with your own credentials and stops if the bucket or run is missing or unreadable, or if the
+run won't fit on the instance's volume (it needs about 15 GiB of the volume for the OS, Docker
+and the image). It then adds the bucket to the role's read permissions if it isn't there yet.
+The role's policies are in [`iam/`](iam/); `run_ec2_bench.py` fills in their `${...}` resources.
+
+If the runs bucket is in a different account from the one that runs the benchmark, the role's
+policy is not enough: the bucket's own policy must also allow the `H3liovizBenchInstance` role
+of the benchmark's account to read `data/h3lioviz/*`. Your own read access, which the check
+uses, doesn't prove the role can read it, so a first run against a bucket in another account
+can still fail at the download step; its error is in `progress.log`.
 
 The instance uses the region's default VPC and its default security group (which allows
 outbound traffic), and needs a public IP to reach SSM, S3 and the public image registry. In a
