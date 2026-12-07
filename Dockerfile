@@ -37,8 +37,7 @@ RUN npm install --prefer-offline --no-audit --progress=false && \
 # ============================================================================
 # Main application stage
 # ============================================================================
-# For GPU (EGL) rendering, use an nvidia/opengl glvnd base image instead and
-# override VTK_DEFAULT_OPENGL_WINDOW below, which forces OSMesa
+# One image renders on the CPU or the GPU; see RENDERER below
 FROM ${BASE_IMAGE} AS base
 
 # Install using bash rather than sh. Allows for sourcing the pip venv. 
@@ -75,7 +74,7 @@ RUN curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2
     rm -rf ./aws awscliv2.zip 
 
 # Since ParaView 6.0 there is one Linux binary for every renderer (X, EGL and
-# a bundled OSMesa). VTK_DEFAULT_OPENGL_WINDOW below picks OSMesa.
+# a bundled OSMesa). server.sh picks one from RENDERER at startup.
 ARG PARAVIEW_VERSION=6.1.1
 ARG PARAVIEW_PYTHON=3.12
 RUN mkdir -p /opt/paraview && \
@@ -109,9 +108,22 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
 RUN uv venv --python ${PARAVIEW_PYTHON} /opt/pv-venv && \
     uv pip install --python /opt/pv-venv/bin/python "wslink==${WSLINK_VERSION}"
 
-# Render with OSMesa as 5.10 did. Left alone, ParaView 6 picks EGL, which
-# crashed at pvpython exit in this image.
-ENV VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow
+# The rendering backend is chosen at runtime by the RENDERER environment
+# variable (gpu or cpu, default cpu). server.sh sets VTK_DEFAULT_OPENGL_WINDOW
+# from it before starting pvpython: cpu selects OSMesa (software), gpu selects
+# EGL (hardware-accelerated, needs a GPU and the NVIDIA Container Toolkit).
+# The NVIDIA_* variables tell the toolkit to mount the host's GPU driver and
+# graphics libraries into the container; they are harmless without a GPU.
+# EGL on the NVIDIA device fails to initialize without "compute", and
+# ParaView then silently renders with Mesa's llvmpipe (CPU) instead.
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility
+# Register NVIDIA's EGL driver with glvnd, which otherwise only knows Mesa's.
+# The library itself is mounted by the toolkit; without a GPU glvnd cannot
+# load it and falls back to Mesa.
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && \
+    echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+        > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
 
 # Separate pip build to prevent having to re-install dependencies on every pvw code change.
 COPY pvw/requirements.txt /pvw/

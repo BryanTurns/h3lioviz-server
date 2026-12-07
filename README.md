@@ -41,8 +41,27 @@ server.sh (paraview/websockets) environment variables:
   wss -> websocket secure
 - EXTRA_PVPYTHON_ARGS: extra arguments to pass to pvpython (comma-separated, no extra spaces)
   Example: "-dr,--mesa-swr"
+- RENDERER: the rendering backend for ParaView \
+  cpu (default) -> OSMesa software rendering, no GPU needed \
+  gpu -> EGL hardware-accelerated rendering, requires `--gpus all` and NVIDIA drivers on the host
 
 Note: If either SERVER_NAME or PROTOCOL is unset, the container uses `ws://localhost`.
+
+#### GPU Rendering
+
+The image supports both CPU and GPU rendering from a single build. ParaView 6
+ships a unified binary that includes OSMesa, EGL and X backends, and the
+`RENDERER` environment variable selects which one to use at container start.
+
+To run with GPU acceleration:
+
+```bash
+docker run --gpus all -e RENDERER=gpu -p 80:80 h3lioviz
+```
+
+The host needs NVIDIA drivers and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html).
+The toolkit mounts the driver into the container at runtime; no NVIDIA packages
+are installed in the image itself.
 
 Paraview & Flask environment variables:
 
