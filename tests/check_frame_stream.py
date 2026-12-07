@@ -46,6 +46,10 @@ class Client:
             raise RuntimeError(json.dumps(m["error"])[:2000])
         return m["result"]
 
+    def drain(self):
+        while not self.events.empty():
+            self.events.get_nowait()
+
     async def frame_events(self, timeout=60):
         while True:
             topic, data, t = await asyncio.wait_for(self.events.get(), timeout)
@@ -118,6 +122,60 @@ async def main():
         async for d, t in c.frame_events():
             if d["type"] == "end":
                 print("  replacing stream:", d); break
+
+        print("== 2b: the view goes back to the frame shown; ParaView's pushes wait for the stream")
+        await c.call("viewport.image.push.observer.add", "-1")
+        await asyncio.sleep(2)
+        c.drain()
+
+        async def run_until_frames(start, n):
+            r = await c.call("pv.h3lioviz.frames.start", {"view": "-1", "size": [640, 480], "start": start, "window": 8})
+            got, pushes = 0, 0
+            while got < n:
+                topic, d, t = await asyncio.wait_for(c.events.get(), 60)
+                if topic == "pv.h3lioviz.frames" and d.get("stream") == r["stream"] and d["type"] == "frame":
+                    got += 1
+                elif topic == "viewport.image.push.subscription" and d.get("image"):
+                    pushes += 1
+            return r["stream"], pushes
+
+        async def until_end(sid, seconds=30):
+            pushes = 0
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                topic, d, t = await asyncio.wait_for(c.events.get(), seconds)
+                if topic == "pv.h3lioviz.frames" and d.get("stream") == sid and d["type"] == "end":
+                    return d, pushes
+                if topic == "viewport.image.push.subscription" and d.get("image"):
+                    pushes += 1
+            raise AssertionError("no end")
+
+        sid, pushes = await run_until_frames(10, 3)
+        # the client shows time step 11; a still image asked for now is held back
+        await c.call("pv.h3lioviz.frames.ack", sid, 0, 11)
+        await c.call("viewport.image.push", {"view": "-1", "size": [640, 480]})
+        await asyncio.sleep(1.5)
+        held = 0
+        while not c.events.empty():
+            topic, d, t = c.events.get_nowait()
+            if topic == "viewport.image.push.subscription" and d.get("image"):
+                held += 1
+        await c.call("pv.h3lioviz.colorby", "velocity")
+        end, _ = await until_end(sid)
+        index = await c.call("pv.time.index.get")
+        print(f"  pushes during stream {pushes + held}; end {end}; view at index {index}")
+        assert pushes + held == 0, "ParaView pushed an image while the stream ran"
+        assert end["reason"] == "changed" and end.get("index") == 11, end
+        assert index == 11, index
+
+        # a change of time is not undone
+        sid, _ = await run_until_frames(30, 2)
+        await c.call("pv.time.index.set", 60)
+        end, _ = await until_end(sid)
+        index = await c.call("pv.time.index.get")
+        print(f"  seek: end {end}; view at index {index}")
+        assert end["reason"] == "changed" and "index" not in end, end
+        assert index == 60, index
 
         print("== 3: errors")
         for bad in ({"size": [5, 5], "start": 0}, {"size": [640, 480], "start": len(times)}, {"size": [640, 480], "start": 0, "window": 0}, {"size": [640, 480], "start": 0, "step": 0}):
