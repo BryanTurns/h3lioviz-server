@@ -343,6 +343,7 @@ def run(args):
 
     instance_id = None
     status = None
+    terminate_failed = False
     try:
         for attempt in range(6):
             try:
@@ -403,11 +404,26 @@ def run(args):
                 print(f"Kept {instance_id}; it stops itself {args.max_hours} h after launch. "
                       f"Connect: aws ssm start-session --profile {args.profile} --target {instance_id}")
             else:
-                aws("ec2", "terminate-instances", "--instance-ids", instance_id)
-                print(f"Terminated {instance_id}")
+                try:
+                    aws("ec2", "terminate-instances", "--instance-ids", instance_id)
+                    print(f"Terminated {instance_id}")
+                except AwsError as exc:
+                    # Most likely the credentials expired during the run. Don't lose the
+                    # results message over it, and say how to finish the job.
+                    terminate_failed = True
+                    where = f"--profile {args.profile} --region {aws.region}"
+                    print(
+                        f"\nCould not terminate {instance_id}: {exc}\n"
+                        f"It is still running, and stops itself {args.max_hours} h after launch.\n"
+                        f"To terminate it now, sign in again and run:\n"
+                        f"  {sys.argv[0]} cleanup {where} --yes\n"
+                        f"or, for only this instance:\n"
+                        f"  aws ec2 terminate-instances {where} --instance-ids {instance_id}",
+                        file=sys.stderr,
+                    )
 
     print(f"\nStatus: {status}\nResults: {local_out}\nIn S3: {s3_job}/")
-    if status != "Success":
+    if status != "Success" or terminate_failed:
         sys.exit(1)
 
 

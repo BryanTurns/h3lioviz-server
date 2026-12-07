@@ -85,8 +85,11 @@ The benchmark records the instance type, AMI and availability zone in `result.js
 
 ## Leftover instances
 
-If this script is killed before it terminates the instance, the instance still stops itself
-after `--max-hours`. To find and terminate any benchmark instances sooner:
+If this script can't terminate the instance, the instance still stops itself after
+`--max-hours`. That happens when the script is killed, or when your credentials expire during a
+long run. In the second case the script still downloads the results, then prints the instance ID
+and the commands to terminate it, and exits with an error. To find and terminate any benchmark
+instances sooner:
 
 ```sh
 bench/ec2/run_ec2_bench.py cleanup --profile NAFN-Development          # list
