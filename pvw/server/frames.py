@@ -20,6 +20,11 @@ MAX_SIDE = 8192
 # Frames rendered but not yet encoded. Each holds its raw pixels, about
 # 6 MB at 1920 by 1080.
 MAX_ENCODING = 3
+# How long a frame's send may hold up the next render. A frame larger than
+# aiohttp's write buffer waits for the socket to drain before its message
+# goes out, and a render blocks the loop that drains it, so without this
+# wait the message reaches the client only after the next render.
+SEND_WAIT = 0.05
 # Pillow encodes outside Python's lock, but asks for the lock again between
 # output chunks of MAXBLOCK bytes, and a render holds the lock until it
 # ends. One chunk large enough for any frame lets an encode run through a
@@ -31,8 +36,12 @@ _encoder = concurrent.futures.ThreadPoolExecutor(
 
 
 class _Stream:
-    def __init__(self, stream_id, view, size, indices, quality, window):
+    def __init__(self, stream_id, view, size, indices, quality, window, shown):
         self.id = stream_id
+        # The index of the time step the client shows, from its acks
+        self.shown = shown
+        # The time the stream last set the view to
+        self.rendered_time = None
         self.view = view
         self.size = size
         self.indices = indices
@@ -56,17 +65,21 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
     Messages on TOPIC:
       {"type": "frame", "stream", "index", "time", "image" (JPEG attachment),
        "format": "jpeg", "size", "workTime" (ms to render, without encoding)}
-      {"type": "end", "stream", "reason", "message"?}, reason being "done",
+      {"type": "end", "stream", "reason", "message"?, "index"?}, reason being "done",
       "stopped" (frames.stop), "replaced" (another frames.start), "changed"
       (something changed what the frames show: frames already received for
       the stream are stale) or "error".
     A frame of a stream can arrive after the stream's end; the client drops
     it.
 
-    The stream moves the view's time. Once a stream ends, the view is at the
-    time of the stream's last frame, whatever the client shows; the client
-    sets the time it shows (pv.time.index.set) before it asks for images
-    again.
+    The stream owns the view while it runs: it moves the view's time ahead
+    of the client, and ParaView's own image pushes are held back (see
+    _ImageDelivery in app_server.py), since they would show those later time
+    steps. When a change ends the stream, the view goes back to the time
+    step the client last said it shows (the "index" of the end message),
+    before ParaView renders the change. Otherwise, once a stream ends, the
+    view is at the time of the stream's last frame; the client sets the time
+    it shows (pv.time.index.set) before it asks for images again.
     """
 
     def __init__(self, app):
@@ -75,6 +88,11 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         self._ids = itertools.count(1)
         self._stream = None
         self._observing = False
+
+    @property
+    def active(self):
+        """Whether a stream is running"""
+        return self._stream is not None
 
     @exportRpc("pv.h3lioviz.frames.start")
     def start(self, options):
@@ -132,20 +150,30 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
 
         self._observe_changes()
         self._end("replaced")
-        stream = _Stream(next(self._ids), view, size, indices, quality, window)
+        # Until its first ack, the client shows the step before the first frame
+        shown = indices[0] - step
+        if not 0 <= shown < len(times):
+            shown = None
+        stream = _Stream(next(self._ids), view, size, indices, quality, window, shown)
         self._stream = stream
         stream.task = asyncio.ensure_future(self._run(stream))
         return {"stream": stream.id, "indices": indices}
 
     @exportRpc("pv.h3lioviz.frames.ack")
-    def ack(self, stream_id, count=1):
-        """Give the stream back count credits, one per frame the client has
-        used. An ack for a stream that has ended is ignored."""
-        if not (_is_int(count) and count > 0):
-            raise ValueError("count must be a positive integer")
+    def ack(self, stream_id, count=1, shown=None):
+        """Give the stream back count credits (0 or more), one per frame the
+        client has used, and say which time step index the client shows. An
+        ack for a stream that has ended is ignored."""
+        if not (_is_int(count) and count >= 0):
+            raise ValueError("count must be an integer, 0 or more")
         stream = self._stream
         if stream is None or stream.id != stream_id:
             return
+        if shown is not None:
+            times = pvs.GetAnimationScene().TimeKeeper.TimestepValues
+            if not (_is_int(shown) and 0 <= shown < len(times)):
+                raise ValueError("shown must be a time step index")
+            stream.shown = shown
         stream.credits = min(stream.credits + count, MAX_WINDOW)
         stream.wake.set()
 
@@ -157,8 +185,20 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
 
     def changed(self):
         """Something changed what the frames show: end the stream, whose
-        frames from here on would mix the old picture with the new"""
-        self._end("changed")
+        frames from here on would mix the old picture with the new, and put
+        the view back on the time step the client shows"""
+        stream = self._stream
+        if stream is None:
+            return
+        index = None
+        time_keeper = pvs.GetAnimationScene().TimeKeeper
+        # A change of time (pv.time.index.set) is not undone: the view is
+        # only put back if it is still at the time the stream set
+        if stream.shown is not None and time_keeper.Time == stream.rendered_time:
+            time_keeper.Time = time_keeper.TimestepValues[stream.shown]
+            stream.view.SMProxy.UpdateVTKObjects()
+            index = stream.shown
+        self._end("changed", index=index)
 
     def onClose(self, client_id):
         self._end("stopped")
@@ -170,11 +210,13 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         if self._observing:
             return
         self._observing = True
+        # A higher priority than ParaView's image delivery, so the stream has
+        # ended and the view's time is back before ParaView renders
         application = self.getApplication()
         for event in ("UpdateEvent", "StartInteractionEvent"):
-            application.AddObserver(event, lambda *args: self.changed())
+            application.AddObserver(event, lambda *args: self.changed(), 1.0)
 
-    def _end(self, reason, message=None):
+    def _end(self, reason, message=None, index=None):
         stream = self._stream
         if stream is None:
             return
@@ -184,6 +226,8 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         reply = {"type": "end", "stream": stream.id, "reason": reason}
         if message:
             reply["message"] = message
+        if index is not None:
+            reply["index"] = index
         self.publish(TOPIC, reply)
 
     async def _run(self, stream):
@@ -256,6 +300,7 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
             frame["image"] = self.addAttachment(frame["image"])
             sending = asyncio.ensure_future(self._send(frame))
             sent += 1
+            await asyncio.wait([sending], timeout=SEND_WAIT)
         return sending
 
     def _render(self, stream, index, time_value):
@@ -268,6 +313,7 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         # Fires the app's time observer, which moves the time stamp, the
         # satellites and the Earth
         scene.TimeKeeper.Time = time_value
+        stream.rendered_time = scene.TimeKeeper.Time
         # Apply the time to the view now (see _ImageDelivery.stillRender)
         view.SMProxy.UpdateVTKObjects()
         if list(view.ViewSize) != stream.size:
