@@ -365,6 +365,10 @@ class App(pv_protocols.ParaViewWebProtocol):
         )
         self.cme_contours.ContourBy = ["POINTS", self.model.get_variable("density")]
         self.cme_contours.Isosurfaces = []
+        # As for self.cme: the gradient normals of a contour of the structured
+        # grid can point away from the viewer, which shades the surface dark.
+        # Without them the renderer derives the normals from the polygons.
+        self.cme_contours.ComputeNormals = 0
         self.cme_contours.PointMergeMethod = "Uniform Binning"
 
         # Create a threshold that can be modified by the user, we use
@@ -372,6 +376,8 @@ class App(pv_protocols.ParaViewWebProtocol):
         self.threshold = pvs.Contour(registrationName="Threshold", Input=self.data)
         self.threshold.ContourBy = ["POINTS", self.model.get_variable("density")]
         self.threshold.Isosurfaces = [10, 50]
+        # See cme_contours: gradient normals shade the surface dark
+        self.threshold.ComputeNormals = 0
         self.threshold.PointMergeMethod = "Uniform Binning"
 
         # Create the slices
