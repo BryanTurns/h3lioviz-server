@@ -9,6 +9,22 @@ import paraview.simple as pvs
 from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline
 from vtkmodules.vtkIONetCDF import vtkNetCDFCFReader
 
+
+def detect_program(dirname, default="enlil"):
+    """Identify the model independently of the structured-grid extension."""
+    metadata = dirname / "metadata.json"
+    if metadata.exists():
+        with metadata.open() as stream:
+            program = json.load(stream).get("program")
+        if program:
+            return program.lower()
+    if any(dirname.glob("pv-tim*.vts")) or any(dirname.glob("pv-*.nc")):
+        return "enlil"
+    if any(dirname.glob("data_*.vts")):
+        return "euhforia"
+    return default
+
+
 # The dimensions of the Enlil variables, in the order the reader needs them
 ENLIL_DIMENSIONS = "(longitude, latitude, radius)"
 
@@ -224,6 +240,8 @@ class Enlil(Model):
         super().__init__(dirname=dirname, variable_mapping=variable_mapping)
 
         self._sources = self._create_sources(dirname)
+        # Keep a stable output so switching between VTS and legacy NetCDF runs
+        # does not disconnect the slices, contours, or satellite field lines.
         self.data = pvs.PassThrough(
             registrationName="enlil-pointdata", Input=self._sources[-1]
         )
@@ -500,6 +518,8 @@ class EnlilSatellite(ModelSatellite):
         Tuple (X, Y, Z) of the position of the satellite to the requested time.
         """
         if self.name in ("mars", "venus", "mercury"):
+            # Interpolate in the stored model frame, clamping to the endpoints
+            # outside the trajectory's time coverage.
             seconds = (self.times - self.times[0]) / np.timedelta64(1, "s")
             requested = (np.datetime64(time) - self.times[0]) / np.timedelta64(1, "s")
             return tuple(

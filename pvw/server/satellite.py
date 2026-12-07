@@ -422,6 +422,12 @@ class _TexturedPlanet(Satellite):
         self.texture_display.hide()
         self.label_display.hide()
 
+    def delete(self):
+        """Delete this planet's pipeline objects and their displays"""
+        # Newest first, as Satellite.delete; a planet has no fieldline
+        for source in (self.texture_map, self.label, self.sat):
+            pvs.Delete(source)
+
 
 class Mars(_TexturedPlanet):
     _radius_ratio = 2106.1 / 3958.8

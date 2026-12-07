@@ -214,6 +214,7 @@ class App(pv_protocols.ParaViewWebProtocol):
         # changes of run
         self._satellites_visible = INITIAL_VISIBILITY["satellites"]
         self._fieldlines_visible = INITIAL_VISIBILITY["sat_fieldlines"]
+        self._inner_planets_visible = False
         self._current_lut = None
 
     @exportRpc("pv.h3lioviz.load_model")
@@ -272,10 +273,7 @@ class App(pv_protocols.ParaViewWebProtocol):
             else:
                 raise ValueError(f"No run available for id: {run_id}")
 
-        # Automatic detection of data source Enlil vs Euhforia.
-        # Euhforia uses data_*.vts; Enlil VTS uses pv-tim*.vts.
-        if len(list(data_dir.glob("data_*.vts"))):
-            program = "euhforia"
+        program = models.detect_program(data_dir, default=program)
         if program not in MODELS:
             raise ValueError(
                 f"We cannot load {program} data at this time, only enlil and euhforia are supported"
@@ -319,12 +317,8 @@ class App(pv_protocols.ParaViewWebProtocol):
 
     def _init_filters(self):
         """Initialize all of the paraview filters"""
-        # Force all cell data to point data in the volume
-        self.data = pvs.CellDatatoPointData(
-            registrationName=f"3D-CellDatatoPointData", Input=self.model.data
-        )
-        self.data.ProcessAllArrays = 1
-        self.data.PassCellData = 1
+        # Models expose point data; new ENLIL files already close the seam on disk.
+        self.data = self.model.data
 
         self.bvec = pvs.Calculator(registrationName="3D-Bvec", Input=self.data)
         self.bvec.AttributeType = "Point Data"
@@ -696,33 +690,27 @@ class App(pv_protocols.ParaViewWebProtocol):
                 sat.show_fieldline()
             self.satellites[name] = sat
 
-        # Inner planets (optional HelioWeb data)
+        # HelioWeb planet data is optional and may differ between runs.
+        # Planets have no fieldlines.
         for name, planet_cls in (
             ("mars", satellite.Mars),
             ("venus", satellite.Venus),
             ("mercury", satellite.Mercury),
         ):
-            if name in self.model.satellites:
-                if name not in self.satellites:
-                    self.satellites[name] = planet_cls(
-                        self.model.satellites[name], self.view
-                    )
-                else:
-                    self.satellites[name].change_satellite_data(
-                        self.model.satellites[name]
-                    )
-            elif name in self.satellites:
-                self.satellites.pop(name)
-
-        # Fieldlines for non-planet satellites and Earth
-        for name, sat in self.satellites.items():
-            if name in INNER_PLANETS:
+            if name not in self.model.satellites:
+                if name in self.satellites:
+                    self.satellites.pop(name).delete()
                 continue
-            if not hasattr(sat, "stream_input"):
-                sat.add_fieldline(self.bvec)
-        self.earth.add_fieldline(self.bvec) if not hasattr(self.earth, "stream_input") else None
-        self._previous_time = None
-        self.update(None, None)
+            if name in self.satellites:
+                self.satellites[name].change_satellite_data(
+                    self.model.satellites[name]
+                )
+                continue
+            planet = planet_cls(self.model.satellites[name], self.view)
+            planet.set_label_size(self._font_size(SATELLITE_LABEL_SIZE))
+            if self._inner_planets_visible:
+                planet.show()
+            self.satellites[name] = planet
 
     @exportRpc("pv.h3lioviz.get_available_runs")
     def get_available_runs(self):
@@ -759,7 +747,8 @@ class App(pv_protocols.ParaViewWebProtocol):
             Name of variable to colormap all of the surfaces by
         """
         variable = self.model.get_variable(name)
-        return self.model.data.CellData.GetArray(variable).GetRange()
+        self.data.UpdatePipeline(time=pvs.GetAnimationScene().TimeKeeper.Time)
+        return self.data.PointData.GetArray(variable).GetRange()
 
     @exportRpc("pv.h3lioviz.visibility")
     def change_visibility(self, obj, visibility):
@@ -1188,12 +1177,20 @@ class App(pv_protocols.ParaViewWebProtocol):
 
     @exportRpc("pv.h3lioviz.toggle_inner_planets")
     def toggle_inner_planets(self, visibility):
+        """
+        Toggles the visibility of the inner planets on/off from the view
+
+        visibility : str ("on", "off")
+            What to set the visibility to
+        """
+        self._remember("inner_planets", "toggle_inner_planets", visibility)
         if visibility == "on":
             hide_show = "show"
         elif visibility == "off":
             hide_show = "hide"
         else:
             return ["Visibility can only be 'on' or 'off'"]
+        self._inner_planets_visible = visibility == "on"
         for sat in INNER_PLANETS:
             if sat in self.satellites:
                 getattr(self.satellites[sat], hide_show)()
