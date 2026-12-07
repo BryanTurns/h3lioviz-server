@@ -36,7 +36,6 @@ SETUPS = [
     "+radial",
     "+streamlines",
     "+fieldlines",
-    "+cme",
     "+contour",
     "everything",
 ]

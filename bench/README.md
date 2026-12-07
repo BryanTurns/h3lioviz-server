@@ -134,9 +134,8 @@ coloured by pressure, with no streamlines, field lines, radial slice or threshol
 | `+radial` | radial slice |
 | `+streamlines` | ecliptic streamlines and arrows |
 | `+fieldlines` | Earth and satellite field lines |
-| `+cme` | the CME toggle (`dp` threshold at 0.001) |
 | `+contour` | the contour toggle with its default (pressure at 5) |
-| `everything` | radial, streamlines, field lines and CME |
+| `everything` | radial, streamlines, field lines and contour |
 
 `layer_cost_vs_frontend_default` in the summary is each warm setup's median total minus the
 frontend default's.

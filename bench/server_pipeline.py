@@ -254,7 +254,7 @@ def main():
         call(f"visibility:{obj}", app.change_visibility, obj, state)
 
     def frontend_state():
-        # Slices panel (cme is always forced off; its own toggle uses threshold)
+        # Slices panel (the frontend always forces cme off)
         vis("cme", "off")
         vis("lat_slice", "on")
         vis("lon_slice", "on")
@@ -295,11 +295,7 @@ def main():
             vis("lon_streamlines", "on")
         if name in ("+fieldlines", "everything"):
             vis("sat_fieldlines", "on")
-        if name in ("+cme", "everything"):
-            # The frontend's CME toggle
-            vis("threshold", "on")
-            call("set_threshold", app.set_threshold, "dp", [0, 0.001])
-        if name == "+contour":
+        if name in ("+contour", "everything"):
             # The frontend's contour toggle with its defaults: pressure at 5
             vis("threshold", "on")
             call("set_threshold", app.set_threshold, "pressure", [5])
