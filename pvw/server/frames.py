@@ -1,10 +1,15 @@
 import asyncio
+import collections
+import concurrent.futures
+import io
 import itertools
 import time
 import traceback
 
 import paraview.simple as pvs
 from paraview.web import protocols as pv_protocols
+from PIL import Image, ImageFile
+from vtkmodules.vtkRenderingCore import vtkWindowToImageFilter
 from wslink import register as exportRpc
 
 TOPIC = "pv.h3lioviz.frames"
@@ -12,10 +17,17 @@ TOPIC = "pv.h3lioviz.frames"
 # client's memory whatever window the client asks for
 MAX_WINDOW = 64
 MAX_SIDE = 8192
-# How often to ask ParaView whether a frame's image is encoded, and how long
-# to wait for one before ending the stream
-ENCODE_POLL = 0.005
-ENCODE_TIMEOUT = 10.0
+# Frames rendered but not yet encoded. Each holds its raw pixels, about
+# 6 MB at 1920 by 1080.
+MAX_ENCODING = 3
+# Pillow encodes outside Python's lock, but asks for the lock again between
+# output chunks of MAXBLOCK bytes, and a render holds the lock until it
+# ends. One chunk large enough for any frame lets an encode run through a
+# render. Only the bytes written are touched.
+ImageFile.MAXBLOCK = max(ImageFile.MAXBLOCK, 16 * 1024 * 1024)
+_encoder = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="frame-encode"
+)
 
 
 class _Stream:
@@ -43,7 +55,7 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
 
     Messages on TOPIC:
       {"type": "frame", "stream", "index", "time", "image" (JPEG attachment),
-       "format": "jpeg", "size", "workTime" (ms)}
+       "format": "jpeg", "size", "workTime" (ms to render, without encoding)}
       {"type": "end", "stream", "reason", "message"?}, reason being "done",
       "stopped" (frames.stop), "replaced" (another frames.start), "changed"
       (something changed what the frames show: frames already received for
@@ -175,31 +187,39 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         self.publish(TOPIC, reply)
 
     async def _run(self, stream):
+        # The frames being encoded, in order: (frame without its image,
+        # future of the JPEG bytes)
+        encoding = collections.deque()
         sending = None
         try:
             times = list(pvs.GetAnimationScene().TimeKeeper.TimestepValues)
             for index in stream.indices:
                 while stream.credits <= 0 and not stream.stopped:
+                    sending = await self._send_encoded(stream, encoding, sending, False)
                     stream.wake.clear()
-                    await stream.wake.wait()
+                    if encoding:
+                        # Wake for whichever comes first, an ack or an encode
+                        woken = asyncio.ensure_future(stream.wake.wait())
+                        await asyncio.wait(
+                            [woken, encoding[0][1]], return_when=asyncio.FIRST_COMPLETED
+                        )
+                        woken.cancel()
+                    else:
+                        await stream.wake.wait()
                 if stream.stopped:
                     return
-                frame = await self._render(stream, index, times[index])
-                if frame is None:
-                    return
+                while len(encoding) >= MAX_ENCODING:
+                    sending = await self._send_encoded(stream, encoding, sending, True, 1)
+                    if stream.stopped:
+                        return
                 stream.credits -= 1
-                # wslink matches attachments to a message by searching it for
-                # their keys, and "wslink_bin1" is found in "wslink_bin12", so
-                # every attachment waiting to be sent can go out again with
-                # another frame. Sending one frame at a time keeps a single
-                # frame attachment waiting, and gives the loop the socket's
-                # back pressure; the next frame renders while one is sent.
-                if sending is not None:
-                    await sending
+                encoding.append(self._render(stream, index, times[index]))
+                # Let acks, stops and sends through between renders
+                await asyncio.sleep(0)
+                sending = await self._send_encoded(stream, encoding, sending, False)
                 if stream.stopped:
                     return
-                frame["image"] = self.addAttachment(frame["image"])
-                sending = asyncio.ensure_future(self._send(frame))
+            sending = await self._send_encoded(stream, encoding, sending, True)
             if sending is not None:
                 await sending
             if self._stream is stream:
@@ -209,9 +229,39 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
             if self._stream is stream:
                 self._end("error", repr(e))
 
-    async def _render(self, stream, index, time_value):
-        """Render one time step; returns the frame, or None if the stream
-        ended while its image was being encoded"""
+    async def _send_encoded(self, stream, encoding, sending, wait, limit=None):
+        """
+        Send the encoded frames at the head of encoding, in order. With wait,
+        wait for them to be encoded (at most limit of them); without, send
+        only those already encoded, while no send is under way. Returns the
+        last send's task.
+
+        wslink matches attachments to a message by searching it for their
+        keys, and "wslink_bin1" is found in "wslink_bin12", so every
+        attachment waiting to be sent can go out again with another frame.
+        Sending one frame at a time keeps a single frame attachment waiting,
+        and gives the loop the socket's back pressure.
+        """
+        sent = 0
+        while encoding and (limit is None or sent < limit):
+            frame, image = encoding[0]
+            if not wait and not (image.done() and (sending is None or sending.done())):
+                break
+            frame["image"] = await image
+            encoding.popleft()
+            if sending is not None:
+                await sending
+            if stream.stopped:
+                return None
+            frame["image"] = self.addAttachment(frame["image"])
+            sending = asyncio.ensure_future(self._send(frame))
+            sent += 1
+        return sending
+
+    def _render(self, stream, index, time_value):
+        """Render one time step, and start encoding its image on a worker
+        thread. Returns the frame without its image, and the future of the
+        image's JPEG bytes."""
         begin = time.time()
         view = stream.view
         scene = pvs.GetAnimationScene()
@@ -223,33 +273,31 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         if list(view.ViewSize) != stream.size:
             view.ViewSize = stream.size
         self.app.size_text(stream.size[1])
+        view.StillRender()
 
-        application = self.getApplication()
-        application.InvalidateCache(view.SMProxy)
-        image = application.StillRenderToBuffer(view.SMProxy, 0, stream.quality)
-        # ParaView encodes images on its own threads, and until this frame is
-        # encoded it returns the previous image and reports it stale. Asking
-        # again with the returned image's time returns nothing until the
-        # newer image is ready.
-        mtime = application.GetLastStillRenderToMTime()
-        deadline = time.time() + ENCODE_TIMEOUT
-        while image is None or application.GetHasImagesBeingProcessed(view.SMProxy):
-            await asyncio.sleep(ENCODE_POLL)
-            if stream.stopped:
-                return None
-            if time.time() > deadline:
-                raise TimeoutError(f"Time step {index} was not encoded in {ENCODE_TIMEOUT} s")
-            image = application.StillRenderToBuffer(view.SMProxy, mtime, stream.quality)
-        return {
+        capture = vtkWindowToImageFilter()
+        capture.SetInput(view.GetRenderWindow())
+        capture.ReadFrontBufferOff()
+        capture.ShouldRerenderOff()
+        capture.Update()
+        image = capture.GetOutput()
+        width, height, _ = image.GetDimensions()
+        pixels = image.GetPointData().GetScalars()
+        if pixels.GetNumberOfComponents() != 3:
+            raise RuntimeError(f"Captured {pixels.GetNumberOfComponents()} components, not RGB")
+        # A copy: the capture's pixels go with the filter
+        pixels = memoryview(pixels).tobytes()
+        frame = {
             "type": "frame",
             "stream": stream.id,
             "index": index,
             "time": float(time_value),
-            "image": memoryview(image).tobytes(),
             "format": "jpeg",
-            "size": list(application.GetLastStillRenderImageSize()),
+            "size": [width, height],
             "workTime": round((time.time() - begin) * 1000),
         }
+        future = _encoder.submit(_encode, pixels, width, height, stream.quality)
+        return frame, asyncio.wrap_future(future)
 
     async def _send(self, frame):
         # LinkProtocol.publish is wslink's WslinkHandler.publish (wslink 1.x),
@@ -261,3 +309,12 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _encode(pixels, width, height, quality):
+    # VTK's rows go bottom to top: the raw decoder's negative orientation
+    # flips them as it reads
+    image = Image.frombuffer("RGB", (width, height), pixels, "raw", "RGB", 0, -1)
+    out = io.BytesIO()
+    image.save(out, format="JPEG", quality=quality)
+    return out.getvalue()
