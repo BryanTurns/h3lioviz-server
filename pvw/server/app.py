@@ -315,6 +315,21 @@ class App(pv_protocols.ParaViewWebProtocol):
             # The client does not send its settings again on a change of run
             self._replay(client_calls)
 
+    @staticmethod
+    def _smooth_normals(contour, name):
+        """
+        Return a filter that gives a contour smooth point normals taken from
+        its polygons. The contour filter's own gradient normals can point away
+        from the viewer (a dark surface); without normals the surface is
+        flat shaded (blocky). Normals from the polygons agree with the
+        winding the renderer uses to light both sides of the surface.
+        """
+        surface = pvs.SurfaceNormals(registrationName=name, Input=contour)
+        surface.ComputeCellNormals = 0
+        surface.Splitting = 0
+        surface.Consistency = 1
+        return surface
+
     def _init_filters(self):
         """Initialize all of the paraview filters"""
         # Models expose point data; new ENLIL files already close the seam on disk.
@@ -359,6 +374,7 @@ class App(pv_protocols.ParaViewWebProtocol):
         self.cme.ComputeNormals = 0
         self.cme.Isosurfaces = [0.01]
         self.cme.PointMergeMethod = "Uniform Binning"
+        self.cme_surface = self._smooth_normals(self.cme, "contoured_cme-normals")
 
         self.cme_contours = pvs.Contour(
             registrationName="CME-contour", Input=self.threshold_cme
@@ -370,6 +386,9 @@ class App(pv_protocols.ParaViewWebProtocol):
         # Without them the renderer derives the normals from the polygons.
         self.cme_contours.ComputeNormals = 0
         self.cme_contours.PointMergeMethod = "Uniform Binning"
+        self.cme_contours_surface = self._smooth_normals(
+            self.cme_contours, "CME-contour-normals"
+        )
 
         # Create a threshold that can be modified by the user, we use
         # two contours here instead because it looks a bit nicer.
@@ -379,6 +398,9 @@ class App(pv_protocols.ParaViewWebProtocol):
         # See cme_contours: gradient normals shade the surface dark
         self.threshold.ComputeNormals = 0
         self.threshold.PointMergeMethod = "Uniform Binning"
+        self.threshold_surface = self._smooth_normals(
+            self.threshold, "Threshold-normals"
+        )
 
         # Create the slices
         self.lon_slice = slice.Slice(
@@ -567,11 +589,11 @@ class App(pv_protocols.ParaViewWebProtocol):
 
         # The displays are created when first shown
         self.displays = {
-            "cme": LazyDisplay(self.cme, self.view, setup=setup_cme),
+            "cme": LazyDisplay(self.cme_surface, self.view, setup=setup_cme),
             "cme_contours": LazyDisplay(
-                self.cme_contours, self.view, setup=setup_colored
+                self.cme_contours_surface, self.view, setup=setup_colored
             ),
-            "threshold": LazyDisplay(self.threshold, self.view, setup=setup_colored),
+            "threshold": LazyDisplay(self.threshold_surface, self.view, setup=setup_colored),
         }
 
         # Set colormaps
