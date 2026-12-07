@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Benchmark the h3lioviz-server ParaView pipeline, cold and warm.
+
+Runs server_pipeline.py under pvpython inside the server's Docker image, once
+per process, and writes every raw sample plus summary statistics to one JSON
+file. Needs Python 3.8+ and Docker on the host; nothing else.
+
+Each cold repetition evicts the run's files from the page cache and starts a
+new ParaView process, then times startup, the first frame and a full playback
+pass (every file read from disk), followed by warm passes in the same process.
+One more process then runs every setup warm. See README.md beside this file.
+"""
+
+import argparse
+import ctypes
+import datetime
+import json
+import mmap
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
+SCHEMA_VERSION = 1
+SETUPS = [
+    "floor",
+    "frontend-default",
+    "+radial",
+    "+streamlines",
+    "+fieldlines",
+    "+cme",
+    "+contour",
+    "everything",
+]
+STAGES = ["read", "filters", "set_time", "render", "encode", "total", "total_with_encode"]
+STARTUP_STAGES = [
+    "interpreter",
+    "import_paraview",
+    "import_app",
+    "app_init",
+    "load_model",
+    "frontend_state",
+    "first_frame",
+]
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--run",
+        type=Path,
+        default=REPO_ROOT / "data" / "pv-ready-data-58463",
+        help="processed run directory (pv-ready-data-*); default: %(default)s",
+    )
+    parser.add_argument(
+        "--image", default="h3lioviz-server:local", help="server Docker image; default: %(default)s"
+    )
+    parser.add_argument(
+        "--server-code",
+        type=Path,
+        help="mount this pvw/server directory over the image's copy, to test "
+        "uncommitted code without rebuilding (e.g. ./pvw/server)",
+    )
+    parser.add_argument("--label", default="run", help="name for this result; default: %(default)s")
+    parser.add_argument("--out", type=Path, help="results file; default: bench/results/<label>-<time>.json")
+    parser.add_argument(
+        "--cold-reps", type=int, default=3, help="new processes per cold setup; default: %(default)s"
+    )
+    parser.add_argument(
+        "--warm-passes",
+        type=int,
+        default=1,
+        help="warm playback passes after each cold pass, and per setup in the warm process; "
+        "default: %(default)s",
+    )
+    parser.add_argument(
+        "--setups",
+        default=",".join(SETUPS),
+        help="setups for the warm process, comma separated, or 'none'; default: all "
+        f"({', '.join(SETUPS)})",
+    )
+    parser.add_argument(
+        "--cold-setups",
+        default="frontend-default",
+        help="setups that get cold repetitions, comma separated, or 'none'; default: %(default)s",
+    )
+    parser.add_argument(
+        "--timesteps",
+        default="all",
+        help="'all', a count N (spread evenly), or start:stop:step; default: %(default)s",
+    )
+    parser.add_argument(
+        "--first-index",
+        type=int,
+        help="timestep of the first frame; default: the frontend's choice (two after the CME start)",
+    )
+    parser.add_argument(
+        "--evict",
+        choices=["data", "all", "none"],
+        default="data",
+        help="before each cold process: evict only the run's files (data, no root needed), "
+        "drop the whole page cache (all, uses sudo), or nothing; default: %(default)s",
+    )
+    parser.add_argument("--size", default="1200x800", help="view size WxH; default: %(default)s")
+    parser.add_argument("--quality", type=int, default=100, help="JPEG quality; default: %(default)s")
+    parser.add_argument(
+        "--mode",
+        choices=["breakdown", "production"],
+        default="breakdown",
+        help="breakdown times read and each filter separately; production runs the "
+        "server's own path only (to check instrumentation overhead); default: %(default)s",
+    )
+    parser.add_argument("--cpuset", help="docker --cpuset-cpus for the server container, e.g. 0-3")
+    parser.add_argument("--memory", help="docker --memory limit, e.g. 8g")
+    parser.add_argument(
+        "--pvpython-args",
+        default="",
+        help="extra pvpython arguments, comma separated (EXTRA_PVPYTHON_ARGS); "
+        "'--venv /opt/pv-venv' is added on its own when the image has that venv, as the launcher does",
+    )
+    parser.add_argument("--quick", action="store_true", help="smoke test: 1 cold rep, 12 timesteps, 2 setups")
+    args = parser.parse_args(argv)
+    if args.quick:
+        args.cold_reps = 1
+        args.timesteps = "12"
+        if args.setups == ",".join(SETUPS):
+            args.setups = "frontend-default,+streamlines"
+    args.setups = split_setups(parser, args.setups, "--setups")
+    args.cold_setups = split_setups(parser, args.cold_setups, "--cold-setups")
+    match = re.fullmatch(r"(\d+)x(\d+)", args.size)
+    if not match:
+        parser.error("--size must look like 1200x800")
+    args.size = [int(match[1]), int(match[2])]
+    if not 1 <= args.quality <= 100:
+        parser.error("--quality must be 1 to 100")
+    args.run = args.run.expanduser().resolve()
+    if not args.run.is_dir():
+        parser.error(f"run directory not found: {args.run}")
+    if args.server_code:
+        args.server_code = args.server_code.expanduser().resolve()
+        if not (args.server_code / "app.py").is_file():
+            parser.error(f"--server-code has no app.py: {args.server_code}")
+    return args
+
+
+def split_setups(parser, value, option):
+    if value.strip().lower() == "none":
+        return []
+    names = [v.strip() for v in value.split(",") if v.strip()]
+    for name in names:
+        if name not in SETUPS:
+            parser.error(f"{option}: unknown setup {name!r}; choose from {', '.join(SETUPS)}")
+    return names
+
+
+# ---------------------------------------------------------------- page cache
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+_PAGE = mmap.PAGESIZE
+
+
+def resident_bytes(path):
+    """Bytes of the file currently in the page cache (via mincore), or None."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = _libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        if addr in (None, ctypes.c_void_p(-1).value):
+            return None
+        try:
+            pages = (size + _PAGE - 1) // _PAGE
+            vec = (ctypes.c_ubyte * pages)()
+            if _libc.mincore(addr, size, vec) != 0:
+                return None
+            return min(sum(v & 1 for v in vec) * _PAGE, size)
+        finally:
+            _libc.munmap(addr, size)
+    finally:
+        os.close(fd)
+
+
+def run_files(run):
+    return sorted(p for p in run.iterdir() if p.is_file())
+
+
+def cache_state(run):
+    files = run_files(run)
+    total = sum(p.stat().st_size for p in files)
+    try:
+        resident = sum(resident_bytes(p) or 0 for p in files)
+    except OSError:
+        return {"bytes": total, "resident_bytes": None, "resident_fraction": None}
+    return {"bytes": total, "resident_bytes": resident, "resident_fraction": resident / total if total else 0}
+
+
+def evict(run, how):
+    if how == "none":
+        return
+    if how == "all":
+        subprocess.run(["sync"], check=True)
+        result = subprocess.run(
+            ["sudo", "-n", "tee", "/proc/sys/vm/drop_caches"],
+            input=b"3\n",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            sys.exit(
+                "--evict all needs passwordless sudo for 'tee /proc/sys/vm/drop_caches': "
+                + result.stderr.decode().strip()
+            )
+        return
+    for path in run_files(run):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
+# ---------------------------------------------------------------- environment
+
+
+def command_output(cmd, cwd=None):
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def host_info():
+    info = {
+        "platform": platform.platform(),
+        "kernel": platform.release(),
+        "cpu_count": os.cpu_count(),
+        "cpu_model": None,
+        "mem_total_gib": None,
+        "ec2": None,
+    }
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    info["cpu_model"] = line.split(":", 1)[1].strip()
+                    break
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    info["mem_total_gib"] = round(int(line.split()[1]) / 1024**2, 2)
+    except OSError:
+        pass
+    info["ec2"] = ec2_info()
+    return info
+
+
+def ec2_info():
+    """Instance type and placement from the EC2 metadata service, only on EC2."""
+    try:
+        vendor = Path("/sys/devices/virtual/dmi/id/board_vendor").read_text()
+    except OSError:
+        return None
+    if "Amazon" not in vendor:
+        return None
+    import urllib.request
+
+    base = "http://169.254.169.254/latest"
+    try:
+        token_req = urllib.request.Request(
+            f"{base}/api/token", method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}
+        )
+        token = urllib.request.urlopen(token_req, timeout=1).read().decode()
+        out = {}
+        for key in ("instance-type", "placement/availability-zone", "ami-id"):
+            req = urllib.request.Request(f"{base}/meta-data/{key}", headers={"X-aws-ec2-metadata-token": token})
+            out[key] = urllib.request.urlopen(req, timeout=1).read().decode()
+        return out
+    except OSError:
+        return {"error": "metadata service unavailable"}
+
+
+CODE_HASH = (
+    "cd {dir} && find . -name '*.py' -not -path '*/__pycache__/*' | LC_ALL=C sort "
+    "| xargs sha256sum | sha256sum | cut -c1-16"
+)
+
+
+def image_details(image):
+    """The image's pvpython venv (if any) and a hash of its server code."""
+    script = "test -d /opt/pv-venv && echo venv=/opt/pv-venv; echo hash=$(" + CODE_HASH.format(dir="/pvw/server") + ")"
+    out = command_output(["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", script]) or ""
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return values.get("venv"), values.get("hash")
+
+
+def local_code_hash(path):
+    return command_output(["sh", "-c", CODE_HASH.format(dir=f"'{path}'")])
+
+
+def git_info(path):
+    sha = command_output(["git", "rev-parse", "HEAD"], cwd=path)
+    if sha is None:
+        return None
+    status = command_output(["git", "status", "--porcelain"], cwd=path)
+    return {
+        "sha": sha,
+        "branch": command_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=path),
+        "dirty": bool(status),
+    }
+
+
+def image_info(image):
+    out = command_output(["docker", "image", "inspect", image, "--format", "{{json .}}"])
+    if out is None:
+        sys.exit(f"Docker image not found: {image} (build it, or pass --image)")
+    data = json.loads(out)
+    return {"name": image, "id": data.get("Id"), "created": data.get("Created"), "digests": data.get("RepoDigests")}
+
+
+def run_info(run):
+    files = run_files(run)
+    info = {
+        "path": str(run),
+        "name": run.name,
+        "id": run.name[len("pv-ready-data-"):] if run.name.startswith("pv-ready-data-") else run.name,
+        "files": len(files),
+        "vts_files": sum(1 for p in files if p.suffix == ".vts"),
+        "bytes": sum(p.stat().st_size for p in files),
+        "metadata": None,
+        "cme_times": [],
+    }
+    meta = run / "metadata.json"
+    if meta.is_file():
+        try:
+            data = json.loads(meta.read_text())
+            info["metadata"] = {k: data.get(k) for k in ("run_id", "program", "data_format", "grid", "cme_time")}
+            info["cme_times"] = parse_cme_times(data.get("cme_time"))
+        except (OSError, ValueError):
+            pass
+    return info
+
+
+def parse_cme_times(value):
+    """CME start times as epoch seconds; metadata wraps each in quotes."""
+    out = []
+    for item in (value or "").split("\n"):
+        item = item.strip().strip("'\"")
+        if not item:
+            continue
+        try:
+            dt = datetime.datetime.fromisoformat(item.replace("Z", ""))
+        except ValueError:
+            continue
+        out.append(dt.replace(tzinfo=datetime.timezone.utc).timestamp())
+    return out
+
+
+def select_timesteps(spec, count_hint):
+    """Timestep indices to play, or None for all. count_hint is the number of .vts files."""
+    if spec == "all":
+        return None
+    if re.fullmatch(r"\d+", spec):
+        n = int(spec)
+        if n <= 0:
+            sys.exit("--timesteps count must be positive")
+        if not count_hint or n >= count_hint:
+            return None
+        return sorted({round(i * (count_hint - 1) / max(n - 1, 1)) for i in range(n)})
+    match = re.fullmatch(r"(\d*):(\d*)(?::(\d+))?", spec)
+    if not match:
+        sys.exit("--timesteps must be 'all', a count, or start:stop:step")
+    start = int(match[1] or 0)
+    if not match[2] and not count_hint:
+        sys.exit("--timesteps start:stop:step needs a stop for runs without .vts files")
+    stop = int(match[2]) if match[2] else count_hint
+    step = int(match[3] or 1)
+    return list(range(start, stop, step))
+
+
+# ---------------------------------------------------------------- processes
+
+
+def run_process(args, label, setups, passes, cold, timesteps, run, log):
+    data_root = "/data"
+    mount = f"{data_root}/{run['name'] if run['name'].startswith('pv-ready-data-') else 'pv-ready-data-' + run['id']}"
+    config = {
+        "process": label,
+        "cold": cold,
+        "setups": setups,
+        "passes": passes,
+        "mode": args.mode,
+        "data_root": data_root,
+        "run_id": run["id"],
+        "timesteps": timesteps,
+        "first_index": args.first_index,
+        "cme_times": run["cme_times"],
+        "size": args.size,
+        "quality": args.quality,
+    }
+    name = f"h3lioviz-bench-{uuid.uuid4().hex[:8]}"
+    cmd = [
+        "docker", "run", "--rm", "--name", name,
+        "--entrypoint", "/opt/paraview/bin/pvpython",
+        "-e", "BENCH_CONFIG=" + json.dumps(config),
+        "-v", f"{BENCH_DIR}:/bench:ro",
+        "-v", f"{args.run}:{mount}:ro",
+    ]
+    if args.server_code:
+        cmd += ["-v", f"{args.server_code}:/pvw/server:ro"]
+    if args.cpuset:
+        cmd += ["--cpuset-cpus", args.cpuset]
+    if args.memory:
+        cmd += ["--memory", args.memory]
+    cmd.append(args.image)
+    if args.image_venv:
+        cmd += ["--venv", args.image_venv]
+    cmd += [a for a in args.pvpython_args.split(",") if a]
+    cmd.append("/bench/server_pipeline.py")
+
+    events = []
+    log.write(f"\n===== {label} =====\n$ {' '.join(cmd)}\n")
+    started = time.time()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    frames = 0
+    try:
+        for line in proc.stdout:
+            if not line.startswith("BENCH "):
+                log.write(line)
+                continue
+            event = json.loads(line[6:])
+            if event["kind"] == "hello":
+                event["container_launch_s"] = event["wall"] - started
+            events.append(event)
+            if event["kind"] == "startup":
+                print(f"  {label}: first frame after {event['time_to_first_frame']:.2f} s", file=sys.stderr)
+            elif event["kind"] == "frame":
+                frames += 1
+                if frames % 25 == 0:
+                    print(
+                        f"  {label}: {frames} frames ({event['setup']}, {event['pass_kind']})",
+                        file=sys.stderr,
+                    )
+            elif event["kind"] == "error":
+                print(f"  {label}: ERROR {event['message']}\n{event['traceback']}", file=sys.stderr)
+        proc.wait()
+    except KeyboardInterrupt:
+        subprocess.run(["docker", "kill", name], capture_output=True)
+        raise
+    wall = time.time() - started
+    if proc.returncode != 0 and not any(e["kind"] == "error" for e in events):
+        events.append({"kind": "error", "process": label, "message": f"exit code {proc.returncode}; see log"})
+    return events, wall
+
+
+# ---------------------------------------------------------------- statistics
+
+
+def stats(values):
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return {
+        "n": len(values),
+        "mean": statistics.fmean(values),
+        "median": statistics.median(values),
+        "min": min(values),
+        "max": max(values),
+        "stdev": statistics.stdev(values) if len(values) > 1 else None,
+    }
+
+
+def stage_value(frame, stage):
+    if stage in ("total", "total_with_encode"):
+        return frame[stage]
+    return frame["stages"].get(stage)
+
+
+def summarize(startups, frames, switches):
+    summary = {"startup": {}, "playback": {}, "switches": {}}
+
+    # Startup and time to first frame, per cold/warm and setup
+    groups = {}
+    for s in startups:
+        groups.setdefault(("cold" if s["cold"] else "warm", s["setup"]), []).append(s)
+    for (kind, setup), items in groups.items():
+        entry = {
+            "time_to_first_frame": stats([s["time_to_first_frame"] for s in items]),
+            "time_to_first_frame_spare": stats([s.get("time_to_first_frame_spare") for s in items]),
+        }
+        for stage in STARTUP_STAGES:
+            entry[stage] = stats([s["stages"].get(stage) for s in items])
+        entry["first_frame_stages"] = {
+            stage: stats([stage_value(s["first_frame"], stage) for s in items]) for stage in STAGES
+        }
+        summary["startup"][f"{kind}/{setup}"] = entry
+
+    # Playback, per setup and pass kind (prime passes only warm the cache)
+    groups = {}
+    for f in frames:
+        if f["pass_kind"] == "prime":
+            continue
+        groups.setdefault((f["pass_kind"], f["setup"]), []).append(f)
+    for (kind, setup), items in sorted(groups.items()):
+        entry = {}
+        for stage in STAGES:
+            entry[stage] = stats([stage_value(f, stage) for f in items])
+        entry["fps"] = 1 / entry["total_with_encode"]["mean"] if entry["total_with_encode"] else None
+        entry["image_bytes"] = stats([f["image_bytes"] for f in items])
+        entry["disk_read_bytes"] = stats([f.get("disk_read_bytes") for f in items])
+        entry["cpu_s"] = stats([f.get("cpu_s") for f in items])
+        entry["peak_rss_mb"] = max((f.get("peak_rss_mb") or 0) for f in items)
+        details = {}
+        for f in items:
+            for name, value in {**f.get("read_detail", {}), **f.get("filter_detail", {})}.items():
+                details.setdefault(name, []).append(value)
+        entry["per_filter"] = {name: stats(values) for name, values in sorted(details.items())}
+        by_index = {}
+        for f in items:
+            by_index.setdefault(f["index"], []).append(f["total"])
+        slowest = sorted(by_index.items(), key=lambda kv: -statistics.median(kv[1]))[:5]
+        entry["slowest_timesteps"] = [{"index": i, "median_total": statistics.median(v)} for i, v in slowest]
+        summary["playback"][f"{kind}/{setup}"] = entry
+
+    # Cost of each layer over the frontend's view (warm medians)
+    base = summary["playback"].get("warm/frontend-default")
+    if base:
+        summary["layer_cost_vs_frontend_default"] = {
+            key.split("/", 1)[1]: {
+                "median_total_delta": entry["total"]["median"] - base["total"]["median"],
+                "median_render_delta": entry["render"]["median"] - base["render"]["median"]
+                if entry["render"] and base["render"]
+                else None,
+            }
+            for key, entry in summary["playback"].items()
+            if key.startswith("warm/") and key != "warm/frontend-default"
+        }
+
+    for s in switches:
+        summary["switches"].setdefault(f"{s['from_setup']}->{s['to_setup']}", []).append(s["seconds"])
+    summary["switches"] = {k: stats(v) for k, v in summary["switches"].items()}
+    return summary
+
+
+def print_summary(summary):
+    def ms(entry):
+        if not entry:
+            return "      -"
+        return f"{entry['median'] * 1000:7.0f}"
+
+    print("\nStartup (median ms over processes)")
+    print(f"  {'group':32} {'TTFF':>7} {'spare':>7} {'imports':>7} {'load':>7} {'1st frm':>7}  n")
+    for key, e in summary["startup"].items():
+        imports = None
+        if e["import_paraview"] and e["import_app"]:
+            imports = {"median": e["import_paraview"]["median"] + e["import_app"]["median"]}
+        print(
+            f"  {key:32} {ms(e['time_to_first_frame'])} {ms(e['time_to_first_frame_spare'])} "
+            f"{ms(imports)} {ms(e['load_model'])} "
+            f"{ms(e['first_frame'])}  {e['time_to_first_frame']['n']}"
+        )
+    print("\nPlayback (median ms per frame; fps from mean total incl. encode)")
+    print(
+        f"  {'group':32} {'read':>7} {'filters':>7} {'settime':>7} {'render':>7} {'encode':>7} "
+        f"{'total':>7} {'fps':>6} {'n':>5}"
+    )
+    for key, e in summary["playback"].items():
+        print(
+            f"  {key:32} {ms(e['read'])} {ms(e['filters'])} {ms(e['set_time'])} {ms(e['render'])} "
+            f"{ms(e['encode'])} {ms(e['total_with_encode'])} {e['fps']:6.2f} {e['total']['n']:5d}"
+        )
+    if summary.get("layer_cost_vs_frontend_default"):
+        print("\nLayer cost over frontend-default (warm, median ms)")
+        for setup, d in summary["layer_cost_vs_frontend_default"].items():
+            print(f"  {setup:32} {d['median_total_delta'] * 1000:+8.0f}")
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    args = parse_args()
+    if shutil.which("docker") is None:
+        sys.exit("docker not found")
+    run = run_info(args.run)
+    timesteps = select_timesteps(args.timesteps, run["vts_files"] or None)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = args.out or BENCH_DIR / "results" / f"{args.label}-{stamp}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    log_path = out.with_suffix(".log")
+
+    code_dir = args.server_code or REPO_ROOT
+    args.image_venv, image_code_hash = image_details(args.image)
+    checkout_code = args.server_code or REPO_ROOT / "pvw" / "server"
+    checkout_hash = local_code_hash(checkout_code)
+    if not args.server_code and image_code_hash != checkout_hash:
+        print(
+            f"Note: the image's server code differs from {checkout_code}; the git commit "
+            "recorded is this checkout's, not the image's",
+            file=sys.stderr,
+        )
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "label": args.label,
+        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "config": {
+            k: (str(v) if isinstance(v, Path) else v)
+            for k, v in vars(args).items()
+            if k not in ("out",)
+        },
+        "environment": {
+            "host": host_info(),
+            "image": image_info(args.image),
+            "git": git_info(code_dir),
+            "server_code": {
+                "source": "mounted " + str(args.server_code) if args.server_code else "image",
+                "image_hash": image_code_hash,
+                "checkout_hash": checkout_hash,
+                "image_matches_checkout": image_code_hash == checkout_hash,
+            },
+            "run": run,
+        },
+        "processes": [],
+        "startups": [],
+        "frames": [],
+        "switches": [],
+        "errors": [],
+    }
+
+    plan = []
+    for setup in args.cold_setups:
+        for rep in range(args.cold_reps):
+            plan.append((f"cold-{setup}-{rep + 1}", [setup], ["cold"] + ["warm"] * args.warm_passes, True))
+    if args.setups:
+        plan.append(("warm", args.setups, ["prime"] + ["warm"] * args.warm_passes, False))
+    if not plan:
+        sys.exit("nothing to run: no setups and no cold setups")
+
+    print(f"Benchmarking {run['name']} with {args.image}: {len(plan)} processes", file=sys.stderr)
+    with open(log_path, "w") as log:
+        for label, setups, passes, cold in plan:
+            before = None
+            if cold:
+                evict(args.run, args.evict)
+                before = cache_state(args.run)
+                print(
+                    f"{label}: page cache holds {before['resident_fraction']:.0%} of the run"
+                    if before["resident_fraction"] is not None
+                    else f"{label}: starting",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"{label}: setups {', '.join(setups)}", file=sys.stderr)
+            events, wall = run_process(args, label, setups, passes, cold, timesteps, run, log)
+            process = {"label": label, "cold": cold, "setups": setups, "passes": passes,
+                       "wall_s": wall, "cache_before": before}
+            for e in events:
+                kind = e.pop("kind")
+                if kind == "hello":
+                    process["container_launch_s"] = e["container_launch_s"]
+                elif kind == "meta":
+                    process["meta"] = e
+                elif kind == "startup":
+                    result["startups"].append(e)
+                elif kind == "frame":
+                    result["frames"].append(e)
+                elif kind == "switch":
+                    result["switches"].append(e)
+                elif kind == "done":
+                    process["script_s"] = e["seconds"]
+                elif kind == "error":
+                    result["errors"].append(e)
+            result["processes"].append(process)
+
+    result["summary"] = summarize(result["startups"], result["frames"], result["switches"])
+    result["finished"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    out.write_text(json.dumps(result, indent=1))
+    print_summary(result["summary"])
+    print(f"\nResults: {out}\nLog: {log_path}")
+    if result["errors"]:
+        print(f"{len(result['errors'])} process error(s); see the log", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
