@@ -301,7 +301,7 @@ def main():
         _, future = st["protocol"]._render(st["state"], index, times[index])
         return future, T() - begin
 
-    def stream_single(index, pipeline=None):
+    def stream_single(index):
         """One frame alone: render, then wait for its JPEG, as for the first frame of a stream"""
         st = stream_setup()
         wall_start = time.time()
@@ -394,11 +394,14 @@ def main():
     first_index = min(max(first_index, 0), len(times) - 1)
 
     paths = config["paths"]
-    single = stream_single if paths[0] == "stream" else frame
+    if paths[0] == "stream":
+        single = stream_single
+    else:
+        def single(index):
+            return frame(index, visible_pipeline())
     if "stream" in paths:
         stream_setup()  # fail now, not at the first stream pass, if there is no frames.py
-    pipeline = visible_pipeline()
-    first = single(first_index, pipeline)
+    first = single(first_index)
     startup["first_frame"] = first["total_with_encode"]
     time_to_first_frame = sum(startup.values())
     # With the launcher's spare process, pvpython, the imports and App() are
@@ -407,7 +410,7 @@ def main():
         startup[k] for k in ("load_model", "frontend_state", "first_frame")
     )
 
-    info = pipeline[0][-1].GetDataInformation()
+    info = app.data.GetDataInformation()
     emit(
         "meta",
         process=process_label,
@@ -504,7 +507,7 @@ def main():
             s = T()
             apply_setup(setup)
             applied = T() - s
-            sample = single(index, visible_pipeline())
+            sample = single(index)
             emit(
                 "switch",
                 process=process_label,

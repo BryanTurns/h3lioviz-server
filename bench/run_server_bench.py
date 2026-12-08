@@ -388,7 +388,6 @@ def run_info(run):
         "name": run.name,
         "id": run.name[len("pv-ready-data-"):] if run.name.startswith("pv-ready-data-") else run.name,
         "files": len(files),
-        "vts_files": sum(1 for p in files if p.suffix == ".vts"),
         "bytes": sum(p.stat().st_size for p in files),
         "metadata": None,
         "cme_times": [],
