@@ -169,6 +169,8 @@ EXPOSE 80
 # This can be overridden for local testing with `-v ${PWD}/pvw:/pvw`
 COPY pvw /pvw
 
+RUN mkdir -p /data/launcher/log
+
 # Copy the built frontend from the builder stage
 # This only rebuilds when the frontend-builder stage changes
 FROM base AS frontend-true
@@ -184,3 +186,4 @@ FROM frontend-${BUILD_FRONTEND} AS final
 # overridden in the child container.  In that case, use the "start.sh"
 # script instead, or you can provide a custom one.
 ENTRYPOINT ["/opt/paraviewweb/scripts/server.sh"]
+
