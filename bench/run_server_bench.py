@@ -41,7 +41,7 @@ SETUPS = [
     "+contour",
     "everything",
 ]
-STAGES = ["read", "filters", "set_time", "render", "encode", "total", "total_with_encode"]
+STAGES = ["read", "filters", "set_time", "render", "wait", "encode", "total", "total_with_encode"]
 # The machine counts as busy before the start above this share of its CPU time [%]
 BASELINE_BUSY_WARN_PCT = 10
 RESOURCE_METRICS = [
@@ -128,6 +128,15 @@ def parse_args(argv=None):
         default="breakdown",
         help="breakdown times read and each filter separately; production runs the "
         "server's own path only (to check instrumentation overhead); default: %(default)s",
+    )
+    parser.add_argument(
+        "--frame-path",
+        choices=["request", "stream", "both"],
+        default="request",
+        help="how frames are produced: request (the client asks for each time step and waits for its "
+        "image), stream (the server's frame stream renders ahead and encodes while the next frame "
+        "renders; needs server code with frames.py), or both, each in its own cold processes and "
+        "in the warm process; default: %(default)s",
     )
     parser.add_argument("--cpuset", help="docker --cpuset-cpus for the server container, e.g. 0-3")
     parser.add_argument("--memory", help="docker --memory limit, e.g. 8g")
@@ -325,11 +334,14 @@ CODE_HASH = (
 
 
 def image_details(image):
-    """The image's pvpython venv (if any) and a hash of its server code."""
-    script = "test -d /opt/pv-venv && echo venv=/opt/pv-venv; echo hash=$(" + CODE_HASH.format(dir="/pvw/server") + ")"
+    """The image's pvpython venv (if any), a hash of its server code, and whether that has frames.py."""
+    script = (
+        "test -d /opt/pv-venv && echo venv=/opt/pv-venv; test -f /pvw/server/frames.py && echo frames=yes; "
+        "echo hash=$(" + CODE_HASH.format(dir="/pvw/server") + ")"
+    )
     out = command_output(["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", script]) or ""
     values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    return values.get("venv"), values.get("hash")
+    return values.get("venv"), values.get("hash"), values.get("frames") == "yes"
 
 
 def local_code_hash(path):
@@ -419,7 +431,7 @@ def select_timesteps(spec, count_hint):
 # ---------------------------------------------------------------- processes
 
 
-def run_process(args, label, setups, passes, cold, timesteps, run, log):
+def run_process(args, label, setups, passes, cold, paths, timesteps, run, log):
     data_root = "/data"
     mount = f"{data_root}/{run['name'] if run['name'].startswith('pv-ready-data-') else 'pv-ready-data-' + run['id']}"
     config = {
@@ -427,6 +439,7 @@ def run_process(args, label, setups, passes, cold, timesteps, run, log):
         "cold": cold,
         "setups": setups,
         "passes": passes,
+        "paths": paths,
         "mode": args.mode,
         "data_root": data_root,
         "run_id": run["id"],
@@ -515,6 +528,11 @@ def stats(values):
     }
 
 
+def group_key(path, kind, setup):
+    """Name of a summary group; the request path's names have no prefix."""
+    return f"{kind}/{setup}" if path == "request" else f"{path}/{kind}/{setup}"
+
+
 def stage_value(frame, stage):
     if stage in ("total", "total_with_encode"):
         return frame[stage]
@@ -539,15 +557,16 @@ def resource_stats(samples, windows):
     return entry
 
 
-def summarize(startups, frames, switches, samples=()):
+def summarize(startups, frames, switches, samples=(), passes=()):
     summary = {"startup": {}, "playback": {}, "switches": {}}
 
     # Startup and time to first frame, per cold/warm and setup
     groups = {}
     for s in startups:
-        groups.setdefault(("cold" if s["cold"] else "warm", s["setup"]), []).append(s)
-    for (kind, setup), items in groups.items():
+        groups.setdefault((s.get("path", "request"), "cold" if s["cold"] else "warm", s["setup"]), []).append(s)
+    for (path, kind, setup), items in groups.items():
         entry = {
+            "path": path,
             "time_to_first_frame": stats([s["time_to_first_frame"] for s in items]),
             "time_to_first_frame_spare": stats([s.get("time_to_first_frame_spare") for s in items]),
         }
@@ -559,19 +578,24 @@ def summarize(startups, frames, switches, samples=()):
         entry["resources"] = resource_stats(
             samples, [(s["process"], s["wall_start"], s["wall_end"]) for s in items if "wall_start" in s]
         )
-        summary["startup"][f"{kind}/{setup}"] = entry
+        summary["startup"][group_key(path, kind, setup)] = entry
 
     # Playback, per setup and pass kind (prime passes only warm the cache)
     groups = {}
     for f in frames:
         if f["pass_kind"] == "prime":
             continue
-        groups.setdefault((f["pass_kind"], f["setup"]), []).append(f)
-    for (kind, setup), items in sorted(groups.items()):
-        entry = {}
+        groups.setdefault((f.get("path", "request"), f["pass_kind"], f["setup"]), []).append(f)
+    for (path, kind, setup), items in sorted(groups.items()):
+        entry = {"path": path, "kind": kind, "setup": setup}
         for stage in STAGES:
             entry[stage] = stats([stage_value(f, stage) for f in items])
         entry["fps"] = 1 / entry["total_with_encode"]["mean"] if entry["total_with_encode"] else None
+        # Frames per second over whole passes, which also counts what happens between frames
+        entry["pass_fps"] = stats(
+            [x["frames"] / x["seconds"] for x in passes
+             if (x.get("path", "request"), x["pass_kind"], x["setup"]) == (path, kind, setup) and x["seconds"] > 0]
+        )
         entry["image_bytes"] = stats([f["image_bytes"] for f in items])
         entry["disk_read_bytes"] = stats([f.get("disk_read_bytes") for f in items])
         entry["cpu_s"] = stats([f.get("cpu_s") for f in items])
@@ -591,21 +615,25 @@ def summarize(startups, frames, switches, samples=()):
             lo, hi = spans.get((f["process"], f["pass_number"]), (f["wall_start"], f["wall_end"]))
             spans[(f["process"], f["pass_number"])] = (min(lo, f["wall_start"]), max(hi, f["wall_end"]))
         entry["resources"] = resource_stats(samples, [(p, lo, hi) for (p, _), (lo, hi) in spans.items()])
-        summary["playback"][f"{kind}/{setup}"] = entry
+        summary["playback"][group_key(path, kind, setup)] = entry
 
-    # Cost of each layer over the frontend's view (warm medians)
-    base = summary["playback"].get("warm/frontend-default")
-    if base:
-        summary["layer_cost_vs_frontend_default"] = {
-            key.split("/", 1)[1]: {
-                "median_total_delta": entry["total"]["median"] - base["total"]["median"],
-                "median_render_delta": entry["render"]["median"] - base["render"]["median"]
-                if entry["render"] and base["render"]
+    # Cost of each layer over the frontend's view (warm medians), for each frame path
+    for path in sorted({e["path"] for e in summary["playback"].values()}):
+        base = summary["playback"].get(group_key(path, "warm", "frontend-default"))
+        if not base:
+            continue
+        costs = {
+            e["setup"]: {
+                "median_total_delta": e["total"]["median"] - base["total"]["median"],
+                "median_render_delta": e["render"]["median"] - base["render"]["median"]
+                if e["render"] and base["render"]
                 else None,
             }
-            for key, entry in summary["playback"].items()
-            if key.startswith("warm/") and key != "warm/frontend-default"
+            for e in summary["playback"].values()
+            if e["path"] == path and e["kind"] == "warm" and e["setup"] != "frontend-default"
         }
+        name = "layer_cost_vs_frontend_default" + ("" if path == "request" else f"_{path}")
+        summary[name] = costs
 
     for s in switches:
         summary["switches"].setdefault(f"{s['from_setup']}->{s['to_setup']}", []).append(s["seconds"])
@@ -630,15 +658,23 @@ def print_summary(summary):
             f"{ms(imports)} {ms(e['load_model'])} "
             f"{ms(e['first_frame'])}  {e['time_to_first_frame']['n']}"
         )
-    print("\nPlayback (median ms per frame; fps from mean total incl. encode)")
+    print("\nPlayback (median ms per frame; fps from the mean total, pass fps from the length of whole passes)")
     print(
-        f"  {'group':32} {'read':>7} {'filters':>7} {'settime':>7} {'render':>7} {'encode':>7} "
-        f"{'total':>7} {'fps':>6} {'n':>5}"
+        f"  {'group':32} {'read':>7} {'filters':>7} {'settime':>7} {'render':>7} {'wait':>7} {'encode':>7} "
+        f"{'total':>7} {'fps':>6} {'passfps':>7} {'n':>5}"
     )
     for key, e in summary["playback"].items():
+        pass_fps = f"{e['pass_fps']['mean']:7.2f}" if e.get("pass_fps") else f"{'-':>7}"
         print(
             f"  {key:32} {ms(e['read'])} {ms(e['filters'])} {ms(e['set_time'])} {ms(e['render'])} "
-            f"{ms(e['encode'])} {ms(e['total_with_encode'])} {e['fps']:6.2f} {e['total']['n']:5d}"
+            f"{ms(e['wait'])} {ms(e['encode'])} {ms(e['total_with_encode'])} {e['fps']:6.2f} {pass_fps} "
+            f"{e['total']['n']:5d}"
+        )
+    if any(e["path"] == "stream" for e in summary["playback"].values()):
+        print(
+            "  stream rows: render includes set time and the pixel capture; wait is time blocked before the\n"
+            "  render for an encode slot; encode runs on worker threads, overlapped with the next frame's\n"
+            "  render, so it is not in total. Sending the frames over the websocket is not included."
         )
     rows = [(f"startup {key}", e.get("resources")) for key, e in summary["startup"].items()]
     rows += [(key, e.get("resources")) for key, e in summary["playback"].items()]
@@ -662,10 +698,12 @@ def print_summary(summary):
                 f"{cell(r['disk_read_mb_s'], 10, digits=1)} {cell(r['disk_read_mb_s'], 6, 'max')} "
                 f"{cell(r['disk_read_latency_ms'], 8, 'median', 2)} {r['samples']:5d}"
             )
-    if summary.get("layer_cost_vs_frontend_default"):
-        print("\nLayer cost over frontend-default (warm, median ms)")
-        for setup, d in summary["layer_cost_vs_frontend_default"].items():
-            print(f"  {setup:32} {d['median_total_delta'] * 1000:+8.0f}")
+    for name, label in (("layer_cost_vs_frontend_default", "request path"),
+                        ("layer_cost_vs_frontend_default_stream", "stream path")):
+        if summary.get(name):
+            print(f"\nLayer cost over frontend-default (warm, median ms, {label})")
+            for setup, d in summary[name].items():
+                print(f"  {setup:32} {d['median_total_delta'] * 1000:+8.0f}")
 
 
 # ---------------------------------------------------------------- main
@@ -709,7 +747,15 @@ def main():
     log_path = out.with_suffix(".log")
 
     code_dir = args.server_code or REPO_ROOT
-    args.image_venv, image_code_hash = image_details(args.image)
+    args.image_venv, image_code_hash, image_has_frames = image_details(args.image)
+    paths = ["request", "stream"] if args.frame_path == "both" else [args.frame_path]
+    has_frames = (args.server_code / "frames.py").is_file() if args.server_code else image_has_frames
+    if "stream" in paths and not has_frames:
+        sys.exit(
+            "--frame-path stream needs server code with frames.py (the frame stream). "
+            + ("The --server-code directory has none." if args.server_code else "The image's server code has none; "
+               "pass --server-code with a pvw/server that has it, or an image built from code that does.")
+        )
     checkout_code = args.server_code or REPO_ROOT / "pvw" / "server"
     checkout_hash = local_code_hash(checkout_code)
     if not args.server_code and image_code_hash != checkout_hash:
@@ -752,24 +798,27 @@ def main():
         if args.sample_interval > 0
         else None,
         "processes": [],
+        "passes": [],
         "startups": [],
         "frames": [],
         "switches": [],
         "errors": [],
     }
 
-    plan = []
+    plan = []  # (label, setups, passes, cold, frame paths)
     for setup in args.cold_setups:
-        for rep in range(args.cold_reps):
-            plan.append((f"cold-{setup}-{rep + 1}", [setup], ["cold"] + ["warm"] * args.warm_passes, True))
+        for path in paths:
+            for rep in range(args.cold_reps):
+                label = f"cold-{setup}-{rep + 1}" if len(paths) == 1 else f"cold-{setup}-{path}-{rep + 1}"
+                plan.append((label, [setup], ["cold"] + ["warm"] * args.warm_passes, True, [path]))
     if args.setups:
-        plan.append(("warm", args.setups, ["prime"] + ["warm"] * args.warm_passes, False))
+        plan.append(("warm", args.setups, ["prime"] + ["warm"] * args.warm_passes, False, paths))
     if not plan:
         sys.exit("nothing to run: no setups and no cold setups")
 
     print(f"Benchmarking {run['name']} with {args.image}: {len(plan)} processes", file=sys.stderr)
     with open(log_path, "w") as log:
-        for label, setups, passes, cold in plan:
+        for label, setups, passes, cold, process_paths in plan:
             before = None
             if cold:
                 evict(args.run, args.evict)
@@ -782,11 +831,13 @@ def main():
                 )
             else:
                 print(f"{label}: setups {', '.join(setups)}", file=sys.stderr)
-            events, wall, samples, started = run_process(args, label, setups, passes, cold, timesteps, run, log)
+            events, wall, samples, started = run_process(
+                args, label, setups, passes, cold, process_paths, timesteps, run, log
+            )
             if result["resources"]:
                 result["resources"]["samples"] += samples
             process = {"label": label, "cold": cold, "setups": setups, "passes": passes,
-                       "started": started, "wall_s": wall, "cache_before": before}
+                       "paths": process_paths, "started": started, "wall_s": wall, "cache_before": before}
             for e in events:
                 kind = e.pop("kind")
                 if kind == "hello":
@@ -798,6 +849,8 @@ def main():
                     result["startups"].append(e)
                 elif kind == "frame":
                     result["frames"].append(e)
+                elif kind == "pass":
+                    result["passes"].append(e)
                 elif kind == "switch":
                     result["switches"].append(e)
                 elif kind == "done":
@@ -807,7 +860,9 @@ def main():
             result["processes"].append(process)
 
     all_samples = result["resources"]["samples"] if result["resources"] else []
-    result["summary"] = summarize(result["startups"], result["frames"], result["switches"], all_samples)
+    result["summary"] = summarize(
+        result["startups"], result["frames"], result["switches"], all_samples, result["passes"]
+    )
     result["finished"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     out.write_text(json.dumps(result, indent=1))
     print_summary(result["summary"])

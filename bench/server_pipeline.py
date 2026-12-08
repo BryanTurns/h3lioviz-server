@@ -26,6 +26,19 @@ Each frame is split into stages, in the order ParaView would run them anyway:
 In "production" mode the read and filters stages are skipped, so their work
 happens inside set_time exactly as it does in the server. Comparing its total
 with the breakdown mode's total shows the instrumentation overhead.
+
+Two frame paths can be timed (config "paths"). "request" is the one above: the
+client asks for each time step and waits for its image, so render and encode
+follow each other. "stream" is the server's frame stream (frames.py): the real
+FrameStream._render sets the time, renders and captures the pixels, and a JPEG
+encode (Pillow, on two worker threads) overlaps the next frame's render, with
+at most MAX_ENCODING frames waiting to be encoded. A stream frame has these
+stages instead: render (everything _render does), wait (blocked until an encode
+slot is free, before the render), encode (on a worker, not in the total). Its
+total is wait + render, the time between frames, so 1/total is the rate at
+which the stream can produce frames. Sending the frames over the websocket is
+not included. Each pass also gets a "pass" event with its length in seconds,
+which gives the sustained frames per second.
 """
 
 import json
@@ -242,6 +255,73 @@ def main():
             sample["read_detail"] = read_detail
             sample["filter_detail"] = filter_detail
         sample.update(resources.delta())
+        sample["path"] = "request"
+        return sample
+
+    stream = {}
+
+    def stream_setup():
+        """Load the server's frame stream once per process; its _render is what gets timed."""
+        if stream:
+            return stream
+        import asyncio
+
+        try:
+            import frames  # the server's frame stream (frames.py)
+        except ImportError as exc:
+            raise RuntimeError("the stream path needs server code that has frames.py") from exc
+
+        class Encoded(bytes):
+            """The JPEG, with how long its encode took on the worker thread"""
+
+        real_encode = frames._encode
+
+        def timed_encode(*args):
+            begin = T()
+            out = Encoded(real_encode(*args))
+            out.encode_s = T() - begin
+            return out
+
+        frames._encode = timed_encode  # _render finds _encode in the module when it submits
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)  # _render wraps the encode's future for this loop
+        stream.update(
+            asyncio=asyncio,
+            loop=loop,
+            frames=frames,
+            protocol=frames.FrameStream(app),
+            state=frames._Stream(1, view, [width, height], list(range(len(times))), quality, 4, None),
+        )
+        return stream
+
+    def stream_render(index):
+        """FrameStream._render: returns the future of the JPEG, and how long the render took"""
+        st = stream_setup()
+        begin = T()
+        _, future = st["protocol"]._render(st["state"], index, times[index])
+        return future, T() - begin
+
+    def stream_single(index, pipeline=None):
+        """One frame alone: render, then wait for its JPEG, as for the first frame of a stream"""
+        st = stream_setup()
+        wall_start = time.time()
+        start = T()
+        future, render_s = stream_render(index)
+        s = T()
+        encoded = st["loop"].run_until_complete(future)
+        wait_s = T() - s
+        sample = {
+            "index": index,
+            "time": times[index],
+            "stages": {"render": render_s, "wait": wait_s, "encode": encoded.encode_s},
+            "total": render_s,
+            "total_with_encode": T() - start,
+            "image_bytes": len(encoded),
+            "wall_start": wall_start,
+            "wall_end": time.time(),
+            "path": "stream",
+        }
+        sample.update(resources.delta())
         return sample
 
     # --- frontend initial state (what the browser sends after load_model) ---
@@ -313,8 +393,12 @@ def main():
         first_index = frontend_first_index(times, config.get("cme_times", []))
     first_index = min(max(first_index, 0), len(times) - 1)
 
+    paths = config["paths"]
+    single = stream_single if paths[0] == "stream" else frame
+    if "stream" in paths:
+        stream_setup()  # fail now, not at the first stream pass, if there is no frames.py
     pipeline = visible_pipeline()
-    first = frame(first_index, pipeline)
+    first = single(first_index, pipeline)
     startup["first_frame"] = first["total_with_encode"]
     time_to_first_frame = sum(startup.values())
     # With the launcher's spare process, pvpython, the imports and App() are
@@ -332,6 +416,7 @@ def main():
         view_backend=view_property(view, "BackEnd"),
         ray_tracing=view_property(view, "EnableRayTracing"),
         timesteps=len(times),
+        frame_paths=paths,
         cells=info.GetNumberOfCells(),
         points=info.GetNumberOfPoints(),
         cpu_affinity=len(os.sched_getaffinity(0)),
@@ -341,6 +426,7 @@ def main():
         process=process_label,
         setup=config["setups"][0],
         cold=config["cold"],
+        path=paths[0],
         stages=startup,
         time_to_first_frame=time_to_first_frame,
         time_to_first_frame_spare=time_to_first_frame_spare,
@@ -355,18 +441,57 @@ def main():
     if selected is not None:
         order = [i for i in order if i in selected]
 
-    def run_pass(setup, pass_kind, pass_number):
+    def request_pass(labels):
         pipe = visible_pipeline()
         for count, index in enumerate(order):
-            sample = frame(index, pipe)
-            sample.update(
-                process=process_label,
-                setup=setup,
-                pass_kind=pass_kind,
-                pass_number=pass_number,
-                order=count,
-            )
-            emit("frame", **sample)
+            emit("frame", **frame(index, pipe), order=count, **labels)
+
+    def stream_pass(labels):
+        """What FrameStream._run does between frames, without the websocket: wait for an encode
+        slot when MAX_ENCODING frames are waiting, render, let finished encodes through."""
+        st = stream_setup()
+        loop, asyncio_ = st["loop"], st["asyncio"]
+        limit = st["frames"].MAX_ENCODING
+        pending = []  # (sample, future of its JPEG), in render order
+
+        def flush(wait):
+            while pending and (wait or pending[0][1].done()):
+                sample, future = pending.pop(0)
+                encoded = loop.run_until_complete(future) if wait else future.result()
+                sample["stages"]["encode"] = encoded.encode_s
+                sample["image_bytes"] = len(encoded)
+                emit("frame", **sample, **labels)
+
+        for count, index in enumerate(order):
+            wall_start = time.time()
+            start = T()
+            while len(pending) >= limit:
+                loop.run_until_complete(pending[0][1])
+                flush(False)
+            wait_s = T() - start
+            future, render_s = stream_render(index)
+            sample = {
+                "index": index,
+                "time": times[index],
+                "stages": {"render": render_s, "wait": wait_s},
+                "total": wait_s + render_s,
+                "total_with_encode": wait_s + render_s,  # the encode is not on the critical path
+                "wall_start": wall_start,
+                "wall_end": time.time(),
+                "path": "stream",
+                "order": count,
+            }
+            sample.update(resources.delta())
+            pending.append((sample, future))
+            loop.run_until_complete(asyncio_.sleep(0))
+            flush(False)
+        flush(True)
+
+    def run_pass(setup, path, pass_kind, pass_number):
+        labels = dict(process=process_label, setup=setup, pass_kind=pass_kind, pass_number=pass_number)
+        begin = T()
+        (stream_pass if path == "stream" else request_pass)(labels)
+        emit("pass", path=path, frames=len(order), seconds=T() - begin, **labels)
 
     current = config["setups"][0]
     for i, setup in enumerate(config["setups"]):
@@ -376,7 +501,7 @@ def main():
             s = T()
             apply_setup(setup)
             applied = T() - s
-            sample = frame(index, visible_pipeline())
+            sample = single(index, visible_pipeline())
             emit(
                 "switch",
                 process=process_label,
@@ -392,8 +517,11 @@ def main():
         if i > 0:
             # Later setups in this process read from a warm cache already
             passes = [p for p in passes if p == "warm"]
-        for number, pass_kind in enumerate(passes):
-            run_pass(setup, pass_kind, number)
+        for path_index, path in enumerate(paths):
+            # A second path in the same process finds the files cached already
+            kinds = passes if path_index == 0 else [p for p in passes if p == "warm"]
+            for number, pass_kind in enumerate(kinds):
+                run_pass(setup, path, pass_kind, number)
 
     emit("done", process=process_label, seconds=T() - _SCRIPT_START)
 

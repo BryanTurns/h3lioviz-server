@@ -52,7 +52,8 @@ it. A summary table is printed at the end.
 | `--evict data\|all\|none` | `data` | How to clear the cache before a cold process (see below) |
 | `--size WxH` | `1200x800` | View size |
 | `--quality N` | 100 | JPEG quality (the frontend's still quality is 100) |
-| `--mode breakdown\|production` | `breakdown` | `production` skips the per-stage updates (see below) |
+| `--mode breakdown\|production` | `breakdown` | `production` skips the per-stage updates (see below); applies to the request path |
+| `--frame-path request\|stream\|both` | `request` | How frames are produced (see Frame paths below). `stream` needs server code with `frames.py` |
 | `--cpuset`, `--memory` | none | Docker CPU and memory limits for the server container |
 | `--pvpython-args` | none | Extra pvpython arguments, comma separated, like `EXTRA_PVPYTHON_ARGS`. `--venv /opt/pv-venv` is added on its own when the image has it, as the launcher does |
 | `--sample-interval S` | 1 | Seconds between samples of the machine's CPU, memory and disk use; 0 turns sampling off |
@@ -69,6 +70,10 @@ it. A summary table is printed at the end.
 2. **Warm process**: one more process that plays every timestep once to fill the cache
    (**prime**, not included in the statistics). Then, for each setup in `--setups`, it switches
    layers (timing the switch) and plays `--warm-passes` warm passes.
+
+With `--frame-path both`, each cold setup gets `--cold-reps` processes for each path (a process
+runs one path, so each path's cold pass reads the files from disk), and the warm process plays
+every setup in both paths, request first.
 
 A pass starts at the timestep after the first frame, continues forward to the last timestep,
 then wraps around to the start, so every timestep is read once.
@@ -101,7 +106,7 @@ which has already started pvpython, imported everything and created the App. Nei
 the launcher, the WebSocket connection or the browser; the browser-driven latency bench
 measures those.
 
-### Frame stages
+### Frame stages (request path)
 
 | Stage | What it covers |
 | --- | --- |
@@ -123,6 +128,35 @@ image at the same quality, timed after `total`.
 
 Each frame also records `image_bytes`, `disk_read_bytes`, `cpu_s` (CPU time of the process
 during the frame), `rss_mb` and `peak_rss_mb`.
+
+### Frame paths
+
+`request` (the default) is how the server answers a client that asks for each time step and
+waits for its image: render, then encode, one after the other. The stages above are its stages.
+
+`stream` is the server's frame stream (`pvw/server/frames.py`), which renders time steps ahead
+of the client and encodes each frame's JPEG on worker threads while the next frame renders. The
+benchmark calls the stream's own `FrameStream._render` and its encode pool, so it follows that
+code, and it needs server code that has `frames.py`: pass `--server-code` with a `pvw/server` that
+has it if the image's doesn't. A stream frame has these stages:
+
+| Stage | What it covers |
+| --- | --- |
+| `render` | everything `_render` does: set the time, apply it to the view, render and capture the pixels |
+| `wait` | time blocked before the render because `MAX_ENCODING` frames were still waiting to be encoded |
+| `encode` | the Pillow JPEG encode on a worker thread; overlapped with the next render, so not in `total` |
+| `total`, `total_with_encode` | `wait` + `render`: the time between frames, so 1/`total` is the rate the stream produces frames |
+
+The stream's first frame (used for time to first frame) waits for its encode, so there `total_with_encode`
+includes it. Stream frames have no `read`, `filters` or `set_time` stage, because `_render` does all of
+that inside one call. Sending the frames over the websocket, and the client's credits (acks), are
+not included, so the stream numbers are what the server can produce when the client keeps up. Its
+benefit on a slow connection (the request loop takes about 2.5 round trips per frame) is a network
+effect that this benchmark can't show; use the browser latency bench with a delay for that.
+
+Every pass also records its length, so the table's `passfps` is frames divided by the whole pass's
+time, which counts what happens between frames. Summary groups for the stream path are prefixed
+with `stream/`, for example `stream/warm/frontend-default`.
 
 ### Setups
 
@@ -196,7 +230,8 @@ environment     host (CPU, memory, kernel, EC2 instance type when on EC2), image
 processes       per process: cold or warm, setups, cache state before start, container
                 start time, wall time, ParaView version, cells and points
 startups        raw startup samples, with the first frame's full sample
-frames          raw frame samples: process, setup, pass_kind (cold, warm, prime),
+passes          the length of every pass: process, setup, path, pass_kind, frames, seconds
+frames          raw frame samples: process, setup, path, pass_kind (cold, warm, prime),
                 timestep index, stages, filter_detail, read_detail, resources
 switches        layer switches in the warm process: apply time and the next frame
 resources       the sample interval, the disk's device name, and every system sample
