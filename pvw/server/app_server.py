@@ -12,6 +12,7 @@ from paraview.web import protocols as pv_protocols
 from wslink import schedule_callback, server
 
 from app import App
+from frames import FrameStream
 
 
 class _ImageDelivery(pv_protocols.ParaViewWebPublishImageDelivery):
@@ -32,8 +33,21 @@ class _ImageDelivery(pv_protocols.ParaViewWebPublishImageDelivery):
     renders each time step once instead of twice (see stillRender).
     """
 
-    # The h3lioviz App, set by _AppServer.initialize once the app exists
+    # The h3lioviz App and the frame stream, set by _AppServer.initialize
     app = None
+    frames = None
+
+    def pushRender(self, vId, ignoreAnimation=False, staleCount=0):
+        # A running frame stream owns the view, which is at a time step
+        # ahead of the client's: an image of it would flash a later time
+        # step. A change ends the stream before this is asked (FrameStream
+        # observes changes first, and the app tells it of its own), so only
+        # retries for stale images, interaction animation, progressive
+        # renders and requests for a still image (viewport.image.push, which
+        # the client also sends when an interaction ends) are held back.
+        if self.frames is not None and self.frames.active:
+            return
+        super().pushRender(vId, ignoreAnimation, staleCount)
 
     def stillRender(self, options):
         # The client can ask for an image larger than its view (the h3lioviz
@@ -191,6 +205,10 @@ class _AppServer(pv_wslink.PVServerProtocol):
         image_delivery.app = self.app
         # Register the Paraview protocols for dispatching methods
         self.registerVtkWebProtocol(self.app)
+        frame_stream = FrameStream(self.app)
+        self.app.on_change = frame_stream.changed
+        self.registerVtkWebProtocol(frame_stream)
+        image_delivery.frames = frame_stream
 
 
 if __name__ == "__main__":
