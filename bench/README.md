@@ -255,3 +255,8 @@ summary         n, mean, median, min, max, stdev for every stage, grouped by
 Compare results only when they come from the same machine type and run, which the
 `environment` block records. A busy laptop varies a lot from run to run; use a dedicated
 machine for numbers you want to keep.
+
+## Running on EC2
+
+[`ec2/run_ec2_bench.py`](ec2/README.md) runs this benchmark on a new EC2 instance and brings
+the results back, so results come from the same kind of machine every time.
