@@ -147,6 +147,10 @@ has it if the image's doesn't. A stream frame has these stages:
 | `encode` | the Pillow JPEG encode on a worker thread; overlapped with the next render, so not in `total` |
 | `total`, `total_with_encode` | `wait` + `render`: the time between frames, so 1/`total` is the rate the stream produces frames |
 
+`encode` is the time the encode took on its worker thread, not a CPU cost: `frames.py` notes that a render
+holds Python's lock, so an encode can spend part of that time waiting for it. What the frame costs on the
+critical path is `wait`, which is zero when the encodes keep up.
+
 The stream's first frame (used for time to first frame) waits for its encode, so there `total_with_encode`
 includes it. Stream frames have no `read`, `filters` or `set_time` stage, because `_render` does all of
 that inside one call. Sending the frames over the websocket, and the client's credits (acks), are
