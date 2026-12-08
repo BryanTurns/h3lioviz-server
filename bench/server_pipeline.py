@@ -118,7 +118,7 @@ def main():
         startup["interpreter"] = age - (T() - _SCRIPT_START)
     emit("hello", process=process_label, wall=time.time())
 
-    sys.path.insert(0, config.get("server_dir", "/pvw/server"))
+    sys.path.insert(0, "/pvw/server")
 
     t = T()
     import paraview.simple as pvs
@@ -437,9 +437,12 @@ def main():
 
     # --- passes ---
     order = [(first_index + 1 + k) % len(times) for k in range(len(times) - 1)]
-    selected = set(config["timesteps"]) if config["timesteps"] is not None else None
+    selected = select_timesteps(config["timesteps"], len(times))
     if selected is not None:
         order = [i for i in order if i in selected]
+    if not order:
+        raise ValueError(f"--timesteps {config['timesteps']} selects no time step of this run "
+                         f"(it has {len(times)}, and the first frame's, {first_index}, isn't played again)")
 
     def request_pass(labels):
         pipe = visible_pipeline()
@@ -534,18 +537,30 @@ def view_property(view, name):
     return value if isinstance(value, (str, int, float, type(None))) else str(value)
 
 
+def select_timesteps(spec, count):
+    """The timestep indices to play for --timesteps, or None for all of them: "all", a count
+    spread evenly over the run, or start:stop:step (run_server_bench.py checks the syntax)."""
+    if spec == "all":
+        return None
+    if ":" not in spec:
+        n = int(spec)
+        if n >= count:
+            return None
+        return {round(i * (count - 1) / max(n - 1, 1)) for i in range(n)}
+    start, stop, *step = spec.split(":")
+    return set(range(int(start or 0), int(stop) if stop else count, int(step[0]) if step and step[0] else 1))
+
+
 def frontend_first_index(times, cme_times):
-    """The frontend's default first timestep (visualizer.container.ts getTimeTicks)."""
+    """The frontend's default first timestep (getTimeTicks in visualizer.container.ts): two after
+    the first time step past the first CME start, or the middle without CME times. Where that
+    code finds no such time step, indexOf gives -1, so it lands on 1."""
     ticks = [round(t) for t in times]
     if not cme_times:
         return len(ticks) // 2 or 16
     starts = [c for c in cme_times if c > ticks[0]]
-    if not starts:
-        return 16
-    above = [t for t in ticks if t > starts[0]]
-    if not above:
-        return 16
-    return ticks.index(above[0]) + 2
+    above = [t for t in ticks if starts and t > starts[0]]
+    return ticks.index(above[0]) + 2 if above else 1
 
 
 if __name__ == "__main__":

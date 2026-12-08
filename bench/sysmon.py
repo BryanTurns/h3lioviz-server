@@ -15,6 +15,8 @@ import subprocess
 import threading
 import time
 
+# What a /proc read can raise while the files change under it; a sample is skipped then
+READ_ERRORS = (OSError, ValueError, KeyError, IndexError)
 SECTOR_BYTES = 512  # /proc/diskstats counts 512-byte sectors whatever the device's block size
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
@@ -132,7 +134,8 @@ class SystemSampler:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
-        self._first = self._snapshot()
+        # Set before the thread starts, so stop() has it even if the thread never ran
+        self._last = self._snapshot()
         self._thread.start()
         return self
 
@@ -140,9 +143,12 @@ class SystemSampler:
         """Stop sampling and return the samples; the time since the last tick is a short last one."""
         self._stop.set()
         self._thread.join()
-        final = self._snapshot()
-        if final["mono"] - self._last["mono"] > 0.2:
-            self.samples.append(self._sample(self._last, final))
+        try:
+            final = self._snapshot()
+            if final["mono"] - self._last["mono"] > 0.2:
+                self.samples.append(self._sample(self._last, final))
+        except READ_ERRORS:
+            pass
         return self.samples
 
     def _snapshot(self):
@@ -162,15 +168,14 @@ class SystemSampler:
         }
 
     def _run(self):
-        self._last = self._first
         next_tick = self._last["mono"] + self.interval
         while not self._stop.wait(max(0.0, next_tick - time.monotonic())):
             try:
                 current = self._snapshot()
                 self.samples.append(self._sample(self._last, current))
                 self._last = current
-            except OSError:
-                pass  # a file vanished for a moment; the next tick tries again
+            except READ_ERRORS:
+                pass  # a file vanished or read short for a moment; the next tick tries again
             next_tick = max(next_tick + self.interval, time.monotonic())
 
     @staticmethod

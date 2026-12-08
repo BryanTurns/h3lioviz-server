@@ -31,7 +31,8 @@ import sysmon  # beside this file
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
-SCHEMA_VERSION = 1
+# 2: frame paths, passes, system resources and the baseline
+SCHEMA_VERSION = 2
 SETUPS = [
     "floor",
     "frontend-default",
@@ -167,6 +168,18 @@ def parse_args(argv=None):
         args.timesteps = "12"
         if args.setups == ",".join(SETUPS):
             args.setups = "frontend-default,+streamlines"
+    for name in ("cold_reps", "warm_passes", "sample_interval", "baseline_seconds"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} can't be negative")
+    timesteps = re.fullmatch(r"all|(\d+)|(\d*):(\d*)(?::(\d+))?", args.timesteps)
+    if not timesteps:
+        parser.error("--timesteps must be 'all', a count, or start:stop:step")
+    if timesteps[1] is not None and int(timesteps[1]) == 0:
+        parser.error("--timesteps count must be positive")
+    if timesteps[4] is not None and int(timesteps[4]) == 0:
+        parser.error("--timesteps step must be positive")
+    if timesteps[2] and timesteps[3] and int(timesteps[2]) >= int(timesteps[3]):
+        parser.error("--timesteps start:stop needs start below stop")
     args.setups = split_setups(parser, args.setups, "--setups")
     args.cold_setups = split_setups(parser, args.cold_setups, "--cold-setups")
     match = re.fullmatch(r"(\d+)x(\d+)", args.size)
@@ -406,32 +419,10 @@ def parse_cme_times(value):
     return out
 
 
-def select_timesteps(spec, count_hint):
-    """Timestep indices to play, or None for all. count_hint is the number of .vts files."""
-    if spec == "all":
-        return None
-    if re.fullmatch(r"\d+", spec):
-        n = int(spec)
-        if n <= 0:
-            sys.exit("--timesteps count must be positive")
-        if not count_hint or n >= count_hint:
-            return None
-        return sorted({round(i * (count_hint - 1) / max(n - 1, 1)) for i in range(n)})
-    match = re.fullmatch(r"(\d*):(\d*)(?::(\d+))?", spec)
-    if not match:
-        sys.exit("--timesteps must be 'all', a count, or start:stop:step")
-    start = int(match[1] or 0)
-    if not match[2] and not count_hint:
-        sys.exit("--timesteps start:stop:step needs a stop for runs without .vts files")
-    stop = int(match[2]) if match[2] else count_hint
-    step = int(match[3] or 1)
-    return list(range(start, stop, step))
-
-
 # ---------------------------------------------------------------- processes
 
 
-def run_process(args, label, setups, passes, cold, paths, timesteps, run, log):
+def run_process(args, label, setups, passes, cold, paths, run, log):
     data_root = "/data"
     mount = f"{data_root}/{run['name'] if run['name'].startswith('pv-ready-data-') else 'pv-ready-data-' + run['id']}"
     config = {
@@ -443,7 +434,7 @@ def run_process(args, label, setups, passes, cold, paths, timesteps, run, log):
         "mode": args.mode,
         "data_root": data_root,
         "run_id": run["id"],
-        "timesteps": timesteps,
+        "timesteps": args.timesteps,
         "first_index": args.first_index,
         "cme_times": run["cme_times"],
         "size": args.size,
@@ -740,7 +731,7 @@ def main():
     if shutil.which("docker") is None:
         sys.exit("docker not found")
     run = run_info(args.run)
-    timesteps = select_timesteps(args.timesteps, run["vts_files"] or None)
+    image = image_info(args.image)  # before running the image, which would try to pull a missing one
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = args.out or BENCH_DIR / "results" / f"{args.label}-{stamp}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -783,7 +774,7 @@ def main():
         },
         "environment": {
             "host": host_info(),
-            "image": image_info(args.image),
+            "image": image,
             "git": git_info(code_dir),
             "server_code": {
                 "source": "mounted " + str(args.server_code) if args.server_code else "image",
@@ -819,21 +810,29 @@ def main():
     print(f"Benchmarking {run['name']} with {args.image}: {len(plan)} processes", file=sys.stderr)
     with open(log_path, "w") as log:
         for label, setups, passes, cold, process_paths in plan:
-            before = None
-            if cold:
-                evict(args.run, args.evict)
-                before = cache_state(args.run)
-                print(
-                    f"{label}: page cache holds {before['resident_fraction']:.0%} of the run"
-                    if before["resident_fraction"] is not None
-                    else f"{label}: starting",
-                    file=sys.stderr,
+            try:
+                before = None
+                if cold:
+                    evict(args.run, args.evict)
+                    before = cache_state(args.run)
+                    print(
+                        f"{label}: page cache holds {before['resident_fraction']:.0%} of the run"
+                        if before["resident_fraction"] is not None
+                        else f"{label}: starting",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"{label}: setups {', '.join(setups)}", file=sys.stderr)
+                events, wall, samples, started = run_process(
+                    args, label, setups, passes, cold, process_paths, run, log
                 )
-            else:
-                print(f"{label}: setups {', '.join(setups)}", file=sys.stderr)
-            events, wall, samples, started = run_process(
-                args, label, setups, passes, cold, process_paths, timesteps, run, log
-            )
+            except KeyboardInterrupt:
+                # Keep what the finished processes measured; this one's samples are lost
+                print(f"\nInterrupted during {label}; writing the results of the processes before it",
+                      file=sys.stderr)
+                result["errors"].append({"process": label, "message": "interrupted"})
+                result["interrupted"] = True
+                break
             if result["resources"]:
                 result["resources"]["samples"] += samples
             process = {"label": label, "cold": cold, "setups": setups, "passes": passes,

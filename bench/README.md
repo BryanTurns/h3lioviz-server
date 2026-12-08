@@ -47,7 +47,7 @@ it. A summary table is printed at the end.
 | `--warm-passes N` | 1 | Warm passes after each cold pass, and per setup in the warm process |
 | `--cold-setups LIST` | `frontend-default` | Setups that get cold processes (or `none`) |
 | `--setups LIST` | all | Setups for the warm process (or `none`) |
-| `--timesteps SPEC` | `all` | `all`, a count spread evenly, or `start:stop:step` |
+| `--timesteps SPEC` | `all` | `all`, a count spread evenly over the run, or `start:stop:step` (indices; stop defaults to the end). The first frame's timestep isn't played again in the passes |
 | `--first-index N` | frontend's choice | Timestep of the first frame |
 | `--evict data\|all\|none` | `data` | How to clear the cache before a cold process (see below) |
 | `--size WxH` | `1200x800` | View size |
@@ -77,6 +77,9 @@ every setup in both paths, request first.
 
 A pass starts at the timestep after the first frame, continues forward to the last timestep,
 then wraps around to the start, so every timestep is read once.
+
+Ctrl+C stops the run. The results of the processes that had finished are still written, with
+`interrupted` set; what the interrupted process had measured is lost.
 
 ### Cold
 
@@ -225,7 +228,7 @@ include that competition. The baseline is in `environment.baseline`.
 ## Output
 
 ```
-schema_version, label, started, finished
+schema_version, label, started, finished, interrupted (true if stopped with Ctrl+C)
 config          every option used
 environment     host (CPU, memory, kernel, EC2 instance type when on EC2), image id,
                 git commit and dirty state, run (files, size, metadata), and a hash of
