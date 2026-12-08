@@ -71,10 +71,10 @@ class Progress:
         self.upload()
 
 
-def run(progress, cmd, **kwargs):
+def run(progress, cmd):
     """Run a command, sending its output to the progress log; returns its exit code."""
     progress.line("$ " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, **kwargs)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     for line in proc.stdout:
         progress.write(line)
     return proc.wait()

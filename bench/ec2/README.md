@@ -57,8 +57,8 @@ Everything after `--` goes to `run_server_bench.py` (for example `--quick`, `--c
 | `--image` | `public.ecr.aws/swx-trec/pvw-h3lioviz-osmesa:dev` | server image; any image the instance can pull, e.g. a `sha-*` tag |
 | `--server-code DIR` | none | upload a local `pvw/server` and mount it over the image's, to test code that has no published image |
 | `--instance-type` | `c8a.8xlarge` | the production servers' type: 32 vCPU, 64 GiB, about $1.72 an hour on demand in us-east-1 |
-| `--volume-gib` | 60 | root volume (gp3, 3000 IOPS, 125 MB/s, set explicitly so results don't depend on defaults) |
-| `--max-hours` | 3 | the instance shuts itself down, and so terminates, after this |
+| `--volume-gib` | 60 | root volume (gp3, 3000 IOPS, 125 MB/s, set explicitly so results don't depend on defaults); at least 20, since the OS, Docker and the image take about 15 |
+| `--max-hours` | 3 | the instance shuts itself down, and so terminates, after this; at most 48, SSM's limit for one command |
 | `--keep` | off | leave the instance running to inspect it with `aws ssm start-session` |
 | `--label` | `ec2` | name for the job |
 

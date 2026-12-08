@@ -29,7 +29,6 @@ from pathlib import Path
 
 EC2_DIR = Path(__file__).resolve().parent
 BENCH_DIR = EC2_DIR.parent
-REPO_ROOT = BENCH_DIR.parent
 
 ROLE_NAME = "H3liovizBenchInstance"
 POLICY_NAME = "H3liovizBenchJobs"
@@ -42,6 +41,10 @@ DEFAULT_IMAGE = "public.ecr.aws/swx-trec/pvw-h3lioviz-osmesa:dev"
 DEFAULT_INSTANCE_TYPE = "c8a.8xlarge"
 RESULTS_EXPIRE_DAYS = 90
 TERMINAL_STATUSES = {"Success", "Failed", "TimedOut", "Cancelled", "Cancelling"}
+# SSM Run Command's longest executionTimeout
+MAX_HOURS = 48
+# The root volume also holds the OS, Docker and the server image
+VOLUME_OVERHEAD_GIB = 15
 
 
 class AwsError(RuntimeError):
@@ -211,8 +214,7 @@ def check_run(aws, run_s3, volume_gib):
     print(f"Run: {len(files)} files, {size / 1024**3:.2f} GiB")
     if not any(o["Key"].endswith("metadata.json") for o in files):
         print("Warning: no metadata.json in the run; the benchmark will not know its CME times", file=sys.stderr)
-    # The root volume also holds the OS, Docker and the server image (about 8 GiB)
-    room = volume_gib - 15
+    room = volume_gib - VOLUME_OVERHEAD_GIB
     if size / 1024**3 > room:
         sys.exit(f"The run ({size / 1024**3:.1f} GiB) will not fit on a {volume_gib} GiB volume; raise --volume-gib")
 
@@ -283,7 +285,9 @@ def ensure_resources(aws, results_bucket, data_bucket):
 def tar_directory(path, out, arcname, exclude=()):
     def keep(info):
         parts = Path(info.name).parts
-        if "__pycache__" in parts or any(info.name.startswith(f"{arcname}/{e}") for e in exclude):
+        if "__pycache__" in parts or any(
+            info.name == f"{arcname}/{e}" or info.name.startswith(f"{arcname}/{e}/") for e in exclude
+        ):
             return None
         return info
 
@@ -344,7 +348,7 @@ def run(args):
     if harness_args and harness_args[0] == "--":
         harness_args = harness_args[1:]
     for reserved in ("--run", "--image", "--out", "--label", "--server-code"):
-        if reserved in harness_args:
+        if any(a == reserved or a.startswith(reserved + "=") for a in harness_args):
             sys.exit(f"{reserved} is set by this script; pass it to run_ec2_bench.py instead")
 
     aws = Aws(args.profile, args.region)
@@ -469,6 +473,10 @@ def run(args):
     except KeyboardInterrupt:
         print("\nInterrupted", file=sys.stderr)
         status = "Interrupted"
+    except (AwsError, RuntimeError) as exc:
+        # For example the instance never joined SSM, or an AWS call failed
+        print(f"\nError: {exc}", file=sys.stderr)
+        status = "Error"
     finally:
         # Ctrl+C here (a second one, if the run was interrupted) skips the rest of the
         # download, but never the terminate call below, which ignores it
@@ -580,6 +588,11 @@ def main():
     p.set_defaults(func=cleanup)
 
     args = parser.parse_args()
+    if getattr(args, "max_hours", None) is not None and not 0 < args.max_hours <= MAX_HOURS:
+        parser.error(f"--max-hours must be above 0 and at most {MAX_HOURS} (SSM's limit for one command)")
+    if getattr(args, "volume_gib", None) is not None and args.volume_gib < VOLUME_OVERHEAD_GIB + 5:
+        parser.error(f"--volume-gib must be at least {VOLUME_OVERHEAD_GIB + 5}: the OS, Docker and the image "
+                     f"take about {VOLUME_OVERHEAD_GIB}")
     if getattr(args, "server_code", None):
         args.server_code = args.server_code.expanduser().resolve()
         if not (args.server_code / "app.py").is_file():
