@@ -18,6 +18,7 @@ See README.md beside this file.
 import argparse
 import datetime
 import json
+import signal
 import subprocess
 import sys
 import tarfile
@@ -394,33 +395,43 @@ def run(args):
         print("\nInterrupted", file=sys.stderr)
         status = "Interrupted"
     finally:
-        local_out.mkdir(parents=True, exist_ok=True)
-        aws("s3", "cp", "--recursive", "--only-show-errors", f"{s3_job}/output/", str(local_out),
-            json_out=False, check=False)
-        aws("s3", "cp", "--only-show-errors", f"{s3_job}/progress.log", str(local_out / "progress.log"),
-            json_out=False, check=False)
-        if instance_id:
-            if args.keep:
-                print(f"Kept {instance_id}; it stops itself {args.max_hours} h after launch. "
-                      f"Connect: aws ssm start-session --profile {args.profile} --target {instance_id}")
-            else:
-                try:
-                    aws("ec2", "terminate-instances", "--instance-ids", instance_id)
-                    print(f"Terminated {instance_id}")
-                except AwsError as exc:
-                    # Most likely the credentials expired during the run. Don't lose the
-                    # results message over it, and say how to finish the job.
-                    terminate_failed = True
-                    where = f"--profile {args.profile} --region {aws.region}"
-                    print(
-                        f"\nCould not terminate {instance_id}: {exc}\n"
-                        f"It is still running, and stops itself {args.max_hours} h after launch.\n"
-                        f"To terminate it now, sign in again and run:\n"
-                        f"  {sys.argv[0]} cleanup {where} --yes\n"
-                        f"or, for only this instance:\n"
-                        f"  aws ec2 terminate-instances {where} --instance-ids {instance_id}",
-                        file=sys.stderr,
-                    )
+        # Ctrl+C here (a second one, if the run was interrupted) skips the rest of the
+        # download, but never the terminate call below, which ignores it
+        try:
+            local_out.mkdir(parents=True, exist_ok=True)
+            aws("s3", "cp", "--recursive", "--only-show-errors", f"{s3_job}/output/", str(local_out),
+                json_out=False, check=False)
+            aws("s3", "cp", "--only-show-errors", f"{s3_job}/progress.log", str(local_out / "progress.log"),
+                json_out=False, check=False)
+        except KeyboardInterrupt:
+            print("\nInterrupted again: skipping the rest of the download", file=sys.stderr)
+        previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if instance_id:
+                if args.keep:
+                    print(f"Kept {instance_id}; it stops itself {args.max_hours} h after launch. "
+                          f"Connect: aws ssm start-session --profile {args.profile} --target {instance_id}")
+                else:
+                    print(f"Terminating {instance_id} (Ctrl+C is ignored until this is done)")
+                    try:
+                        aws("ec2", "terminate-instances", "--instance-ids", instance_id)
+                        print(f"Terminated {instance_id}")
+                    except AwsError as exc:
+                        # Most likely the credentials expired during the run. Don't lose the
+                        # results message over it, and say how to finish the job.
+                        terminate_failed = True
+                        where = f"--profile {args.profile} --region {aws.region}"
+                        print(
+                            f"\nCould not terminate {instance_id}: {exc}\n"
+                            f"It is still running, and stops itself {args.max_hours} h after launch.\n"
+                            f"To terminate it now, sign in again and run:\n"
+                            f"  {sys.argv[0]} cleanup {where} --yes\n"
+                            f"or, for only this instance:\n"
+                            f"  aws ec2 terminate-instances {where} --instance-ids {instance_id}",
+                            file=sys.stderr,
+                        )
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
 
     print(f"\nStatus: {status}\nResults: {local_out}\nIn S3: {s3_job}/")
     if status != "Success" or terminate_failed:
