@@ -53,10 +53,10 @@ class Aws:
         self.profile = profile
         self.region = region
 
-    def __call__(self, *args, json_out=True, check=True):
+    def __call__(self, *args, json_out=True, check=True, region=None):
         cmd = ["aws", *args, "--profile", self.profile]
-        if self.region:
-            cmd += ["--region", self.region]
+        if region or self.region:
+            cmd += ["--region", region or self.region]
         if json_out:
             cmd += ["--output", "json"]
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -88,6 +88,72 @@ class Aws:
 
 def results_bucket_name(account, region):
     return f"h3lioviz-bench-{account}-{region}"
+
+
+# ---------------------------------------------------------------- cost
+
+
+def on_demand_price(aws, instance_type, region):
+    """USD per hour for a Linux on-demand instance of this type in this region, or None if the
+    Pricing API can't say (it needs the pricing:GetProducts permission)."""
+    try:
+        location = aws("ssm", "get-parameter", "--name",
+                       f"/aws/service/global-infrastructure/regions/{region}/longName")["Parameter"]["Value"]
+        fields = [("instanceType", instance_type), ("location", location), ("operatingSystem", "Linux"),
+                  ("tenancy", "Shared"), ("preInstalledSw", "NA"), ("capacitystatus", "Used")]
+        found = aws(
+            "pricing", "get-products", "--service-code", "AmazonEC2",
+            "--filters", *[f"Type=TERM_MATCH,Field={name},Value={value}" for name, value in fields],
+            region="us-east-1",  # the Pricing API is only served from a few regions
+        )
+        for item in found.get("PriceList", []):
+            for term in json.loads(item)["terms"]["OnDemand"].values():
+                for dimension in term["priceDimensions"].values():
+                    price = float(dimension["pricePerUnit"]["USD"])
+                    if dimension["unit"] == "Hrs" and price > 0:
+                        return price
+    except (AwsError, KeyError, ValueError):
+        pass
+    return None
+
+
+def format_duration(seconds):
+    minutes, secs = divmod(int(round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min {secs} s"
+
+
+def job_cost(instance_type, price, launched_at, online_at, ended_at):
+    """What the job's instance cost: Linux on-demand instances are billed per second, 60 s at
+    least. The EBS volume, S3 and data transfer add a few cents and are not included."""
+    cost = {
+        "instance_type": instance_type,
+        "usd_per_hour": price,
+        "joined_ssm_s": round(online_at - launched_at, 1)
+        if launched_at is not None and online_at is not None else None,
+        "billed_seconds": None,
+        "estimated_usd": None,
+        "includes": "EC2 instance time only",
+    }
+    if launched_at is not None and ended_at is not None:
+        billed = max(60.0, ended_at - launched_at)
+        cost["billed_seconds"] = round(billed, 1)
+        if price is not None:
+            cost["estimated_usd"] = round(price * billed / 3600, 4)
+    return cost
+
+
+def cost_line(cost):
+    if cost["estimated_usd"] is not None:
+        return (f"Estimated cost: ${cost['estimated_usd']:.2f} "
+                f"({format_duration(cost['billed_seconds'])} of {cost['instance_type']} "
+                f"at ${cost['usd_per_hour']:.3f}/h; instance time only)")
+    if cost["billed_seconds"] is not None:
+        return (f"The instance ran {format_duration(cost['billed_seconds'])}; "
+                "its price could not be looked up, so there is no cost estimate")
+    if cost["usd_per_hour"] is not None:
+        return f"The instance is still running, at ${cost['usd_per_hour']:.3f} an hour"
+    return "The instance is still running, and its price could not be looked up"
 
 
 # ---------------------------------------------------------------- resources
@@ -316,6 +382,12 @@ def run(args):
         (tmp / "remote_runner.py").write_text((EC2_DIR / "remote_runner.py").read_text())
         aws("s3", "cp", "--recursive", "--only-show-errors", str(tmp), f"{s3_job}/input/", json_out=False)
 
+    price = on_demand_price(aws, args.instance_type, region)
+    if price is not None:
+        print(f"{args.instance_type}: ${price:.3f} an hour on demand")
+    else:
+        print(f"Could not look up the price of {args.instance_type} (needs pricing:GetProducts); no cost estimate")
+
     ami = aws("ssm", "get-parameter", "--name", AMI_PARAMETER)["Parameter"]["Value"]
     launch = [
         "ec2", "run-instances",
@@ -345,10 +417,12 @@ def run(args):
     instance_id = None
     status = None
     terminate_failed = False
+    launched_at = online_at = ended_at = None
     try:
         for attempt in range(6):
             try:
                 instance_id = aws(*launch)["Instances"][0]["InstanceId"]
+                launched_at = time.time()
                 break
             except AwsError as exc:
                 # A just-created instance profile is not usable for a few seconds
@@ -358,6 +432,7 @@ def run(args):
                 raise
         print(f"Launched {instance_id} ({ami}); waiting for it to join SSM")
         wait_for_ssm(aws, instance_id)
+        online_at = time.time()
 
         commands = [
             "set -euo pipefail",
@@ -415,6 +490,7 @@ def run(args):
                     print(f"Terminating {instance_id} (Ctrl+C is ignored until this is done)")
                     try:
                         aws("ec2", "terminate-instances", "--instance-ids", instance_id)
+                        ended_at = time.time()
                         print(f"Terminated {instance_id}")
                     except AwsError as exc:
                         # Most likely the credentials expired during the run. Don't lose the
@@ -434,6 +510,11 @@ def run(args):
             signal.signal(signal.SIGINT, previous_handler)
 
     print(f"\nStatus: {status}\nResults: {local_out}\nIn S3: {s3_job}/")
+    if instance_id:
+        cost = job_cost(args.instance_type, price, launched_at, online_at, ended_at)
+        local_out.mkdir(parents=True, exist_ok=True)
+        (local_out / "cost.json").write_text(json.dumps(cost, indent=1))
+        print(cost_line(cost))
     if status != "Success" or terminate_failed:
         sys.exit(1)
 

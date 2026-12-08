@@ -5,8 +5,10 @@ so every result comes from the same kind of machine with nothing else running on
 launches the instance, runs the benchmark through SSM Run Command, shows its progress,
 downloads the results and terminates the instance.
 
-A `--quick` job costs about $0.45 on the default instance type, and a full benchmark about
-$1–1.30. The `--max-hours` limit caps a forgotten instance at about $5.
+The script looks up the instance type's on-demand price before it launches (this needs the
+`pricing:GetProducts` permission) and prints the estimated cost when the job ends. The default
+type, `c8a.8xlarge`, is $1.724 an hour in us-east-1, and the `--max-hours` limit (3 by default)
+caps a forgotten instance at about $5.
 
 It needs Python 3.8+ and the AWS CLI v2, signed in to the profile you pass
 (`aws sso login --profile <profile>`). Nothing is installed on your machine, and no SSH key or
@@ -81,6 +83,16 @@ The job's folder holds:
 - `job-result.json`: the image digest, image pull time, run download time and size, and the
   benchmark's exit code.
 - `progress.log`: everything printed on the instance.
+
+`cost.json` is written beside them by this script, on your machine:
+- `usd_per_hour` is the on-demand price at the time of the job.
+- `billed_seconds` is the time from launch to the termination call, at least 60 s. Linux
+  on-demand instances are billed per second, with a 60 s minimum.
+- `estimated_usd` is the price times the billed time. It covers the instance only: the EBS
+  volume, S3 and data transfer add a few cents. It is empty if the price could not be looked up,
+  or if the instance was kept or could not be terminated, because then the billed time isn't
+  known. In those cases the script prints the hourly price instead.
+- `joined_ssm_s` is how long the instance took to become reachable.
 
 The benchmark records the instance type, AMI and availability zone in `result.json` itself.
 
