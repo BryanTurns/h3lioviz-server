@@ -27,6 +27,8 @@ import time
 import uuid
 from pathlib import Path
 
+import sysmon  # beside this file
+
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
 SCHEMA_VERSION = 1
@@ -40,6 +42,14 @@ SETUPS = [
     "everything",
 ]
 STAGES = ["read", "filters", "set_time", "render", "encode", "total", "total_with_encode"]
+# The machine counts as busy before the start above this share of its CPU time [%]
+BASELINE_BUSY_WARN_PCT = 10
+RESOURCE_METRICS = [
+    "cpu_busy_pct", "cpu_user_pct", "cpu_system_pct", "cpu_iowait_pct", "cpu_steal_pct",
+    "cores_busy", "busiest_core_pct", "mem_used_mib", "page_cache_mib",
+    "disk_read_mb_s", "disk_read_iops", "disk_read_latency_ms", "disk_write_mb_s",
+    "disk_busy_pct", "disk_queue_depth", "cpu_stall_pct", "io_stall_pct", "mem_stall_pct",
+]
 STARTUP_STAGES = [
     "interpreter",
     "import_paraview",
@@ -126,6 +136,20 @@ def parse_args(argv=None):
         default="",
         help="extra pvpython arguments, comma separated (EXTRA_PVPYTHON_ARGS); "
         "'--venv /opt/pv-venv' is added on its own when the image has that venv, as the launcher does",
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        default=1.0,
+        help="seconds between samples of the machine's CPU, memory and disk use; 0 turns sampling "
+        "off; default: %(default)s",
+    )
+    parser.add_argument(
+        "--baseline-seconds",
+        type=float,
+        default=5.0,
+        help="seconds to watch what the machine is doing before the benchmark starts; 0 skips it; "
+        "default: %(default)s",
     )
     parser.add_argument("--quick", action="store_true", help="smoke test: 1 cold rep, 12 timesteps, 2 setups")
     args = parser.parse_args(argv)
@@ -434,6 +458,9 @@ def run_process(args, label, setups, passes, cold, timesteps, run, log):
 
     events = []
     log.write(f"\n===== {label} =====\n$ {' '.join(cmd)}\n")
+    sampler = None
+    if args.sample_interval > 0 and sysmon.available():
+        sampler = sysmon.SystemSampler(args.sample_device, args.sample_interval).start()
     started = time.time()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     frames = 0
@@ -461,10 +488,14 @@ def run_process(args, label, setups, passes, cold, timesteps, run, log):
     except KeyboardInterrupt:
         subprocess.run(["docker", "kill", name], capture_output=True)
         raise
+    finally:
+        samples = sampler.stop() if sampler else []
     wall = time.time() - started
     if proc.returncode != 0 and not any(e["kind"] == "error" for e in events):
         events.append({"kind": "error", "process": label, "message": f"exit code {proc.returncode}; see log"})
-    return events, wall
+    for sample in samples:
+        sample["process"] = label
+    return events, wall, samples, started
 
 
 # ---------------------------------------------------------------- statistics
@@ -490,7 +521,25 @@ def stage_value(frame, stage):
     return frame["stages"].get(stage)
 
 
-def summarize(startups, frames, switches):
+def resource_stats(samples, windows):
+    """Statistics of each resource metric over the samples inside the windows, [(process, start,
+    end)] in wall-clock seconds. A sample covers the interval before its time; it belongs to a
+    window if the middle of that interval does."""
+    by_process = {}
+    for sample in samples:
+        by_process.setdefault(sample["process"], []).append(sample)
+    chosen = []
+    for process, start, end in windows:
+        chosen += [x for x in by_process.get(process, []) if start <= x["t"] - x["dt"] / 2 <= end]
+    if not chosen:
+        return None
+    entry = {"samples": len(chosen)}
+    for metric in RESOURCE_METRICS:
+        entry[metric] = stats([x.get(metric) for x in chosen])
+    return entry
+
+
+def summarize(startups, frames, switches, samples=()):
     summary = {"startup": {}, "playback": {}, "switches": {}}
 
     # Startup and time to first frame, per cold/warm and setup
@@ -507,6 +556,9 @@ def summarize(startups, frames, switches):
         entry["first_frame_stages"] = {
             stage: stats([stage_value(s["first_frame"], stage) for s in items]) for stage in STAGES
         }
+        entry["resources"] = resource_stats(
+            samples, [(s["process"], s["wall_start"], s["wall_end"]) for s in items if "wall_start" in s]
+        )
         summary["startup"][f"{kind}/{setup}"] = entry
 
     # Playback, per setup and pass kind (prime passes only warm the cache)
@@ -534,6 +586,11 @@ def summarize(startups, frames, switches):
             by_index.setdefault(f["index"], []).append(f["total"])
         slowest = sorted(by_index.items(), key=lambda kv: -statistics.median(kv[1]))[:5]
         entry["slowest_timesteps"] = [{"index": i, "median_total": statistics.median(v)} for i, v in slowest]
+        spans = {}  # the stretch of time each pass of this group took, in each process
+        for f in items:
+            lo, hi = spans.get((f["process"], f["pass_number"]), (f["wall_start"], f["wall_end"]))
+            spans[(f["process"], f["pass_number"])] = (min(lo, f["wall_start"]), max(hi, f["wall_end"]))
+        entry["resources"] = resource_stats(samples, [(p, lo, hi) for (p, _), (lo, hi) in spans.items()])
         summary["playback"][f"{kind}/{setup}"] = entry
 
     # Cost of each layer over the frontend's view (warm medians)
@@ -583,6 +640,28 @@ def print_summary(summary):
             f"  {key:32} {ms(e['read'])} {ms(e['filters'])} {ms(e['set_time'])} {ms(e['render'])} "
             f"{ms(e['encode'])} {ms(e['total_with_encode'])} {e['fps']:6.2f} {e['total']['n']:5d}"
         )
+    rows = [(f"startup {key}", e.get("resources")) for key, e in summary["startup"].items()]
+    rows += [(key, e.get("resources")) for key, e in summary["playback"].items()]
+    rows = [(key, r) for key, r in rows if r]
+    if rows:
+        def cell(entry, width, field="mean", digits=0, scale=1):
+            if entry is None or entry[field] is None:
+                return f"{'-':>{width}}"
+            return f"{entry[field] / scale:{width}.{digits}f}"
+
+        print("\nSystem resources (whole machine; mean unless marked peak)")
+        print(
+            f"  {'group':32} {'cpu%':>6} {'peak':>5} {'cores':>6} {'iowait%':>8} {'steal%':>7} "
+            f"{'mem GiB':>8} {'disk MB/s':>10} {'peak':>6} {'read ms':>8} {'n':>5}"
+        )
+        for key, r in rows:
+            print(
+                f"  {key:32} {cell(r['cpu_busy_pct'], 6)} {cell(r['cpu_busy_pct'], 5, 'max')} "
+                f"{cell(r['cores_busy'], 6, digits=1)} {cell(r['cpu_iowait_pct'], 8, digits=1)} "
+                f"{cell(r['cpu_steal_pct'], 7, digits=1)} {cell(r['mem_used_mib'], 8, 'max', 1, 1024)} "
+                f"{cell(r['disk_read_mb_s'], 10, digits=1)} {cell(r['disk_read_mb_s'], 6, 'max')} "
+                f"{cell(r['disk_read_latency_ms'], 8, 'median', 2)} {r['samples']:5d}"
+            )
     if summary.get("layer_cost_vs_frontend_default"):
         print("\nLayer cost over frontend-default (warm, median ms)")
         for setup, d in summary["layer_cost_vs_frontend_default"].items():
@@ -590,6 +669,32 @@ def print_summary(summary):
 
 
 # ---------------------------------------------------------------- main
+
+
+def measure_baseline(seconds):
+    """What the machine is doing before the first process starts, and a warning if it is busy."""
+    if not sysmon.available():
+        return None
+    print(f"Watching the machine for {seconds:g} s before starting...", file=sys.stderr)
+    baseline = sysmon.measure_baseline(seconds)
+    baseline["other_containers"] = (command_output(["docker", "ps", "--format", "{{.Names}}"]) or "").split()
+    print(
+        f"  load {baseline['loadavg'][0]:.2f}, CPU {baseline['cpu_busy_pct']:.0f}% busy, "
+        f"{baseline['mem_available_mib'] / 1024:.1f} GiB memory available",
+        file=sys.stderr,
+    )
+    if baseline["cpu_busy_pct"] > BASELINE_BUSY_WARN_PCT or baseline["other_containers"]:
+        top = ", ".join(f"{p['name']} {p['cpu_pct']:.0f}%" for p in baseline["busiest_processes"][:3])
+        parts = [f"the machine is {baseline['cpu_busy_pct']:.0f}% busy"]
+        if baseline["other_containers"]:
+            parts.append(f"{len(baseline['other_containers'])} other container(s) are running")
+        print(
+            f"  Warning: before the benchmark starts, {' and '.join(parts)}"
+            + (f" (busiest, as a share of one core: {top})" if top else "")
+            + "; the timings include that competition",
+            file=sys.stderr,
+        )
+    return baseline
 
 
 def main():
@@ -613,6 +718,14 @@ def main():
             "recorded is this checkout's, not the image's",
             file=sys.stderr,
         )
+    args.sample_device = None
+    if args.sample_interval > 0 and not sysmon.available():
+        print("Note: no /proc here, so no resource samples", file=sys.stderr)
+    elif args.sample_interval > 0:
+        args.sample_device = sysmon.find_device(args.run)
+        if args.sample_device is None:
+            print(f"Note: no block device found for {args.run}; disk samples are left out", file=sys.stderr)
+    baseline = measure_baseline(args.baseline_seconds) if args.baseline_seconds > 0 else None
     result = {
         "schema_version": SCHEMA_VERSION,
         "label": args.label,
@@ -633,7 +746,11 @@ def main():
                 "image_matches_checkout": image_code_hash == checkout_hash,
             },
             "run": run,
+            "baseline": baseline,
         },
+        "resources": {"interval_s": args.sample_interval, "device": args.sample_device, "samples": []}
+        if args.sample_interval > 0
+        else None,
         "processes": [],
         "startups": [],
         "frames": [],
@@ -665,9 +782,11 @@ def main():
                 )
             else:
                 print(f"{label}: setups {', '.join(setups)}", file=sys.stderr)
-            events, wall = run_process(args, label, setups, passes, cold, timesteps, run, log)
+            events, wall, samples, started = run_process(args, label, setups, passes, cold, timesteps, run, log)
+            if result["resources"]:
+                result["resources"]["samples"] += samples
             process = {"label": label, "cold": cold, "setups": setups, "passes": passes,
-                       "wall_s": wall, "cache_before": before}
+                       "started": started, "wall_s": wall, "cache_before": before}
             for e in events:
                 kind = e.pop("kind")
                 if kind == "hello":
@@ -675,6 +794,7 @@ def main():
                 elif kind == "meta":
                     process["meta"] = e
                 elif kind == "startup":
+                    e["wall_start"] = started  # the host launched the container at this time
                     result["startups"].append(e)
                 elif kind == "frame":
                     result["frames"].append(e)
@@ -686,7 +806,8 @@ def main():
                     result["errors"].append(e)
             result["processes"].append(process)
 
-    result["summary"] = summarize(result["startups"], result["frames"], result["switches"])
+    all_samples = result["resources"]["samples"] if result["resources"] else []
+    result["summary"] = summarize(result["startups"], result["frames"], result["switches"], all_samples)
     result["finished"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     out.write_text(json.dumps(result, indent=1))
     print_summary(result["summary"])

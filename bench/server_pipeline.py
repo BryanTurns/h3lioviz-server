@@ -194,6 +194,7 @@ def main():
         t_value = times[index]
         read, filters = pipeline
         stages, read_detail, filter_detail = {}, {}, {}
+        wall_start = time.time()  # lets the host line this frame up with its resource samples
         start = T()
         if config["mode"] == "breakdown":
             for proxy in read:
@@ -234,6 +235,8 @@ def main():
             "total": total,
             "total_with_encode": total + stages["encode"],
             "image_bytes": image_bytes,
+            "wall_start": wall_start,
+            "wall_end": time.time(),
         }
         if read_detail:
             sample["read_detail"] = read_detail
@@ -343,6 +346,7 @@ def main():
         time_to_first_frame_spare=time_to_first_frame_spare,
         frontend_detail=frontend_detail,
         first_frame=first,
+        wall_end=time.time(),
     )
 
     # --- passes ---

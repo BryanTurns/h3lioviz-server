@@ -55,6 +55,8 @@ it. A summary table is printed at the end.
 | `--mode breakdown\|production` | `breakdown` | `production` skips the per-stage updates (see below) |
 | `--cpuset`, `--memory` | none | Docker CPU and memory limits for the server container |
 | `--pvpython-args` | none | Extra pvpython arguments, comma separated, like `EXTRA_PVPYTHON_ARGS`. `--venv /opt/pv-venv` is added on its own when the image has it, as the launcher does |
+| `--sample-interval S` | 1 | Seconds between samples of the machine's CPU, memory and disk use; 0 turns sampling off |
+| `--baseline-seconds S` | 5 | Seconds to watch the machine before the first process starts; 0 skips it |
 | `--quick` | | 1 cold rep, 12 timesteps, 2 setups |
 
 ## What a run does
@@ -140,6 +142,48 @@ coloured by pressure, with no streamlines, field lines, radial slice or threshol
 `layer_cost_vs_frontend_default` in the summary is each warm setup's median total minus the
 frontend default's.
 
+## System resources
+
+While each process runs, a background thread on the host reads the kernel's counters from `/proc`
+once per `--sample-interval` seconds and records one sample per interval. The numbers cover the
+whole machine, not only the container: on a fresh EC2 instance the two are almost the same, and
+on a laptop the difference is whatever else was running. Each sample has the wall-clock time it
+ends at, so it can be lined up with frames and startup (every frame records `wall_start` and
+`wall_end`). Sampling uses a few file reads per second and needs Linux.
+
+| Sample field | What it is |
+| --- | --- |
+| `cpu_busy_pct` | share of all CPU time spent on work (not idle, waiting for I/O, or stolen) |
+| `cpu_user_pct`, `cpu_system_pct` | the user and kernel parts of that |
+| `cpu_iowait_pct` | time with nothing to run while a disk read was outstanding |
+| `cpu_steal_pct` | time the hypervisor gave to other virtual machines; matters on EC2 |
+| `cores_busy` | `cpu_busy_pct` as a number of cores |
+| `busiest_core_pct` | the busiest single core: near 100 with few cores busy means a single thread is the limit |
+| `mem_used_mib`, `mem_available_mib` | memory in use, and what is available without swapping |
+| `page_cache_mib` | the file cache, which fills during a cold pass |
+| `disk_read_mb_s`, `disk_read_iops` | what the disk holding the run actually read; page cache hits don't count |
+| `disk_read_latency_ms` | mean time per read in the interval (blank when there were none) |
+| `disk_write_mb_s` | writes, for example the results |
+| `disk_busy_pct`, `disk_queue_depth` | how much of the interval the disk was busy, and the mean number of requests waiting |
+| `cpu_stall_pct`, `io_stall_pct`, `mem_stall_pct` | the share of the interval in which some task waited for the CPU, a disk read or memory (the kernel's pressure stall information; blank if the kernel has none) |
+
+The disk is the block device that holds the run directory, found through its device number or
+`findmnt`. If none is found, the disk fields are left out and a note is printed.
+
+The summary gives n, mean, median, min, max and stdev for each field, in a `resources` entry on
+every startup group and every playback group. The samples that belong to a group are the ones
+whose interval falls inside that group's frames (or inside startup, from the container launch to
+the end of the first frame). The printed table shows the mean CPU and its peak, cores, iowait,
+steal, peak memory in use, disk read rate (mean and peak) and median read time.
+
+### Baseline
+
+Before the first process starts, the benchmark watches the machine for `--baseline-seconds` and
+records the load average, CPU use, memory, the busiest processes (summed by name, as a share of
+one core) and the names of any other containers running. It prints a warning if the machine is
+more than 10% busy or other containers are running. The benchmark still runs, and the timings
+include that competition. The baseline is in `environment.baseline`.
+
 ## Output
 
 ```
@@ -148,16 +192,20 @@ config          every option used
 environment     host (CPU, memory, kernel, EC2 instance type when on EC2), image id,
                 git commit and dirty state, run (files, size, metadata), and a hash of
                 the image's server code and of this checkout's, so a result says
-                whether the recorded commit is the code that ran
+                whether the recorded commit is the code that ran, and the baseline
 processes       per process: cold or warm, setups, cache state before start, container
                 start time, wall time, ParaView version, cells and points
 startups        raw startup samples, with the first frame's full sample
 frames          raw frame samples: process, setup, pass_kind (cold, warm, prime),
                 timestep index, stages, filter_detail, read_detail, resources
 switches        layer switches in the warm process: apply time and the next frame
+resources       the sample interval, the disk's device name, and every system sample
+                (tagged with its process)
 errors          any process that failed
 summary         n, mean, median, min, max, stdev for every stage, grouped by
-                cold/warm and setup, plus the slowest 5 timesteps and layer costs
+                cold/warm and setup, plus the slowest 5 timesteps and layer costs;
+                each group also has a resources entry with the same statistics for
+                every sample field
 ```
 
 ## Comparing results
