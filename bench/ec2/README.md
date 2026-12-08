@@ -73,7 +73,8 @@ Everything after `--` goes to `run_server_bench.py` (for example `--quick`, `--c
    10 seconds, and this script prints it.
 4. The results are uploaded to `runs/<job>/output/`, downloaded to
    `bench/results/ec2/<job>/`, and the instance is terminated, including after an error or
-   Ctrl-C.
+   Ctrl-C. A second Ctrl+C during the download skips the rest of it, but never the termination,
+   which ignores Ctrl+C.
 
 The job's folder holds:
 - `result.json` and `result.log`: the benchmark's results and ParaView's output.
