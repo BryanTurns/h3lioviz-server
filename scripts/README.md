@@ -31,8 +31,10 @@ Reprocess the original `tim.*.nc` files to generate this format. Evolution NetCD
 and JSON files, HelioWeb data, and solar images keep their existing formats.
 Existing NetCDF runs still load, and VTS takes precedence if both outputs are in
 the same run directory. Run IDs remain unchanged when reprocessing the same input.
-The server does no seam blending. Legacy NetCDF runs retain cell-to-point
-conversion, but must be reprocessed to VTS to receive the seam fix.
+VTS files are joined across longitude 0/360 on disk, so the server reads them as
+they are. Legacy NetCDF runs hold cell data, which the server converts to point data
+and joins across 0/360 as it loads (`pvw/server/longitude_wrapped_point_data.py`),
+so they need no reprocessing for the seam fix.
 Existing VTS files keep their original encoding until regenerated or transcoded.
 
 From the repository root, run the writer/processor regression checks with

@@ -335,7 +335,8 @@ class App(pv_protocols.ParaViewWebProtocol):
 
     def _init_filters(self):
         """Initialize all of the paraview filters"""
-        # Models expose point data; new ENLIL files already close the seam on disk.
+        # Models expose point data, already joined across longitude 0/360 for Enlil:
+        # on disk in VTS runs, and by a filter in models.py for NetCDF runs.
         self.data = self.model.data
 
         self.bvec = pvs.Calculator(registrationName="3D-Bvec", Input=self.data)
