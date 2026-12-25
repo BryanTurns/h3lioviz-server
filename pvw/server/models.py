@@ -9,6 +9,16 @@ import paraview.simple as pvs
 from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline
 from vtkmodules.vtkIONetCDF import vtkNetCDFCFReader
 
+# Adds the filter in longitude_wrapped_point_data.py to paraview.simple, as
+# pvs.LongitudeWrappedCellDataToPointData. The plugin loads in this pvpython
+# process, which runs the pipeline itself, as there is no separate pvserver.
+# remote=False asks for that; remote=True, the default, would do the same on
+# a connection that is not remote.
+pvs.LoadPlugin(
+    str(Path(__file__).resolve().parent / "longitude_wrapped_point_data.py"),
+    remote=False,
+)
+
 
 def detect_program(dirname, default="enlil"):
     """Identify the model independently of the structured-grid extension."""
@@ -251,8 +261,8 @@ class Enlil(Model):
         """Build the reader pipeline for the given directory (or self.dir).
 
         VTS files already contain point data and are read directly.
-        NetCDF files need a CellDatatoPointData filter and use .series
-        indices for fast loading.  Returns the list of pipeline objects
+        NetCDF files need a LongitudeWrappedCellDataToPointData filter and use
+        .series indices for fast loading.  Returns the list of pipeline objects
         created (reader, and filter if any), newest last.
         """
         if dirname is None:
@@ -270,10 +280,11 @@ class Enlil(Model):
             registrationName="enlil-data", FileName=filenames
         )
         reader.Dimensions = ENLIL_DIMENSIONS
-        point_data = pvs.CellDatatoPointData(
+        # Joins the grid across longitude 0/360, which ParaView's own Cell Data
+        # to Point Data does not, so slices show no line there
+        point_data = pvs.LongitudeWrappedCellDataToPointData(
             registrationName="enlil-legacy-pointdata", Input=reader
         )
-        point_data.ProcessAllArrays = 1
         return [reader, point_data]
 
     @staticmethod

@@ -32,6 +32,21 @@ def check_detection():
         assert models.detect_program(directory, default="euhforia") == "enlil"
 
 
+def check_legacy_seam(model, time):
+    """The point data made from a NetCDF run's cells meets at longitude 0/360."""
+    model.data.UpdatePipeline(time=time)
+    grid = servermanager.Fetch(model.data)
+    # Longitude is the slowest axis of the grid the NetCDF reader gives
+    dims = [0, 0, 0]
+    grid.GetDimensions(dims)
+    for key in model._variable_mapping:
+        array = grid.GetPointData().GetArray(model.get_variable(key))
+        assert array is not None, key
+        values = vtk_to_numpy(array).reshape(dims[::-1])
+        np.testing.assert_array_equal(values[0], values[-1])
+        assert not np.array_equal(values[0], values[1]), f"{key} does not vary"
+
+
 def check_model(new, legacy):
     assert models.detect_program(new) == "enlil"
     model = models.Enlil(new)
@@ -80,6 +95,8 @@ def check_model(new, legacy):
         fetched = servermanager.Fetch(cut)
         assert fetched.GetNumberOfCells() > 0
         assert fetched.GetPointData().GetArray("Density") is not None
+        if expected_sources == 2:
+            check_legacy_seam(model, times[0])
     pvs.Delete(cut)
     pvs.Delete(model.data)
     for source in reversed(model._sources):
