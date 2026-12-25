@@ -16,7 +16,7 @@ TOPIC = "pv.h3lioviz.frames"
 # Frames the client may hold unacknowledged: bounds the server's and the
 # client's memory whatever window the client asks for
 MAX_WINDOW = 64
-MAX_SIDE = 8192
+JPEG_QUALITY = 90
 # Frames rendered but not yet encoded. Each holds its raw pixels, about
 # 6 MB at 1920 by 1080.
 MAX_ENCODING = 3
@@ -36,16 +36,15 @@ _encoder = concurrent.futures.ThreadPoolExecutor(
 
 
 class _Stream:
-    def __init__(self, stream_id, view, size, indices, quality, window, shown):
+    def __init__(self, stream_id, view, size, start, window):
         self.id = stream_id
         # The index of the time step the client shows, from its acks
-        self.shown = shown
+        self.shown = start - 1
         # The time the stream last set the view to
         self.rendered_time = None
         self.view = view
         self.size = size
-        self.indices = indices
-        self.quality = quality
+        self.start = start
         self.credits = window
         self.wake = asyncio.Event()
         self.stopped = False
@@ -63,8 +62,8 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
     pv.h3lioviz.frames.ack as it uses frames. One stream runs at a time.
 
     Messages on TOPIC:
-      {"type": "frame", "stream", "index", "time", "image" (JPEG attachment),
-       "format": "jpeg", "size", "workTime" (ms to render, without encoding)}
+      {"type": "frame", "stream", "index", "image" (JPEG attachment),
+       "workTime" (ms to render, without encoding)}
       {"type": "end", "stream", "reason", "message"?, "index"?}, reason being "done",
       "stopped" (frames.stop), "replaced" (another frames.start), "changed"
       (something changed what the frames show: frames already received for
@@ -100,87 +99,46 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         Start streaming frames, ending any stream already running.
 
         options : dict
-            view : str
-                View id, as for viewport.image.push ("-1" for the active view)
             size : [int, int]
                 Image width and height in pixels
             start : int
-                Index of the first time step
-            count : int, optional
-                Number of frames; by default up to the last time step
-            step : int, optional
-                Time steps from one frame to the next, default 1 (negative
-                plays backwards)
-            window : int, optional
-                Frames that may be sent before the first ack, default 4
-            quality : int, optional
-                JPEG quality, 1 to 100, default 100 (as viewport.image.push)
+                Index of the first time step, the one after the time step the
+                client shows. The stream runs to the last time step.
+            window : int
+                Frames that may be sent before the first ack
 
-        Returns {"stream": id, "indices": [time step index of each frame]}
+        Returns {"stream": id}
         """
-        times = list(pvs.GetAnimationScene().TimeKeeper.TimestepValues)
-        if not times:
-            raise ValueError("No run is loaded")
-        size = options.get("size")
-        if not (
-            isinstance(size, list)
-            and len(size) == 2
-            and all(_is_int(s) and 10 < s <= MAX_SIDE for s in size)
-        ):
-            raise ValueError(f"size must be [width, height], each 11 to {MAX_SIDE}")
-        start = options.get("start")
-        if not (_is_int(start) and 0 <= start < len(times)):
-            raise ValueError(f"start must be a time step index, 0 to {len(times) - 1}")
-        step = options.get("step", 1)
-        if not _is_int(step) or step == 0:
-            raise ValueError("step must be a nonzero integer")
-        indices = list(range(start, len(times) if step > 0 else -1, step))
-        count = options.get("count")
-        if count is not None:
-            if not (_is_int(count) and count > 0):
-                raise ValueError("count must be a positive integer")
-            indices = indices[:count]
-        window = options.get("window", 4)
-        if not (_is_int(window) and 1 <= window <= MAX_WINDOW):
-            raise ValueError(f"window must be 1 to {MAX_WINDOW}")
-        quality = options.get("quality", 100)
-        if not (_is_int(quality) and 1 <= quality <= 100):
-            raise ValueError("quality must be 1 to 100")
-        view = self.getView(str(options.get("view", "-1")))
+        start = options["start"]
+        if not 0 < start < len(pvs.GetAnimationScene().TimeKeeper.TimestepValues):
+            raise ValueError(f"No time step to start from at index {start}")
+        window = min(options["window"], MAX_WINDOW)
 
         self._observe_changes()
         self._end("replaced")
-        # Until its first ack, the client shows the step before the first frame
-        shown = indices[0] - step
-        if not 0 <= shown < len(times):
-            shown = None
-        stream = _Stream(next(self._ids), view, size, indices, quality, window, shown)
+        stream = _Stream(
+            next(self._ids), self.getView("-1"), options["size"], start, window
+        )
         self._stream = stream
         stream.task = asyncio.ensure_future(self._run(stream))
-        return {"stream": stream.id, "indices": indices}
+        return {"stream": stream.id}
 
     @exportRpc("pv.h3lioviz.frames.ack")
-    def ack(self, stream_id, count=1, shown=None):
+    def ack(self, stream_id, count, shown):
         """Give the stream back count credits (0 or more), one per frame the
         client has used, and say which time step index the client shows. An
         ack for a stream that has ended is ignored."""
-        if not (_is_int(count) and count >= 0):
-            raise ValueError("count must be an integer, 0 or more")
         stream = self._stream
         if stream is None or stream.id != stream_id:
             return
-        if shown is not None:
-            times = pvs.GetAnimationScene().TimeKeeper.TimestepValues
-            if not (_is_int(shown) and 0 <= shown < len(times)):
-                raise ValueError("shown must be a time step index")
-            stream.shown = shown
+        stream.shown = shown
         stream.credits = min(stream.credits + count, MAX_WINDOW)
         stream.wake.set()
 
     @exportRpc("pv.h3lioviz.frames.stop")
-    def stop(self, stream_id=None):
-        """End the stream (the running one if stream_id is None)"""
-        if self._stream is not None and stream_id in (None, self._stream.id):
+    def stop(self, stream_id):
+        """End the stream"""
+        if self._stream is not None and self._stream.id == stream_id:
             self._end("stopped")
 
     def changed(self):
@@ -194,7 +152,7 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         time_keeper = pvs.GetAnimationScene().TimeKeeper
         # A change of time (pv.time.index.set) is not undone: the view is
         # only put back if it is still at the time the stream set
-        if stream.shown is not None and time_keeper.Time == stream.rendered_time:
+        if time_keeper.Time == stream.rendered_time:
             time_keeper.Time = time_keeper.TimestepValues[stream.shown]
             stream.view.SMProxy.UpdateVTKObjects()
             index = stream.shown
@@ -237,7 +195,7 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         sending = None
         try:
             times = list(pvs.GetAnimationScene().TimeKeeper.TimestepValues)
-            for index in stream.indices:
+            for index in range(stream.start, len(times)):
                 while stream.credits <= 0 and not stream.stopped:
                     sending = await self._send_encoded(stream, encoding, sending, False)
                     stream.wake.clear()
@@ -316,9 +274,11 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         stream.rendered_time = scene.TimeKeeper.Time
         # Apply the time to the view now (see _ImageDelivery.stillRender)
         view.SMProxy.UpdateVTKObjects()
-        if list(view.ViewSize) != stream.size:
+        # As ParaView does, keep the view's size when a side is 10 pixels or
+        # less (a hidden view asks for 0 by 0)
+        if min(stream.size) > 10:
             view.ViewSize = stream.size
-        self.app.size_text(stream.size[1])
+            self.app.size_text(stream.size[1])
         view.StillRender()
 
         capture = vtkWindowToImageFilter()
@@ -329,20 +289,15 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         image = capture.GetOutput()
         width, height, _ = image.GetDimensions()
         pixels = image.GetPointData().GetScalars()
-        if pixels.GetNumberOfComponents() != 3:
-            raise RuntimeError(f"Captured {pixels.GetNumberOfComponents()} components, not RGB")
         # A copy: the capture's pixels go with the filter
         pixels = memoryview(pixels).tobytes()
         frame = {
             "type": "frame",
             "stream": stream.id,
             "index": index,
-            "time": float(time_value),
-            "format": "jpeg",
-            "size": [width, height],
             "workTime": round((time.time() - begin) * 1000),
         }
-        future = _encoder.submit(_encode, pixels, width, height, stream.quality)
+        future = _encoder.submit(_encode, pixels, width, height)
         return frame, asyncio.wrap_future(future)
 
     async def _send(self, frame):
@@ -353,14 +308,10 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
         await handler.sendWrappedMessage(f"publish:{TOPIC}:0", frame)
 
 
-def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _encode(pixels, width, height, quality):
+def _encode(pixels, width, height):
     # VTK's rows go bottom to top: the raw decoder's negative orientation
     # flips them as it reads
     image = Image.frombuffer("RGB", (width, height), pixels, "raw", "RGB", 0, -1)
     out = io.BytesIO()
-    image.save(out, format="JPEG", quality=quality)
+    image.save(out, format="JPEG", quality=JPEG_QUALITY)
     return out.getvalue()
