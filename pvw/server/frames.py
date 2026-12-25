@@ -197,21 +197,23 @@ class FrameStream(pv_protocols.ParaViewWebProtocol):
             times = list(pvs.GetAnimationScene().TimeKeeper.TimestepValues)
             for index in range(stream.start, len(times)):
                 while stream.credits <= 0 and not stream.stopped:
-                    sending = await self._send_encoded(stream, encoding, sending, False)
+                    # Cleared before the send, which can let an ack or a stop in
                     stream.wake.clear()
+                    sending = await self._send_encoded(stream, encoding, sending, False)
+                    # Wake for an ack or a stop, or for the next frame to send:
+                    # once the send under way ends, or else once it is encoded
+                    waits = [asyncio.ensure_future(stream.wake.wait())]
                     if encoding:
-                        # Wake for whichever comes first, an ack or an encode
-                        woken = asyncio.ensure_future(stream.wake.wait())
-                        await asyncio.wait(
-                            [woken, encoding[0][1]], return_when=asyncio.FIRST_COMPLETED
-                        )
-                        woken.cancel()
-                    else:
-                        await stream.wake.wait()
+                        busy = sending is not None and not sending.done()
+                        waits.append(sending if busy else encoding[0][1])
+                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    waits[0].cancel()
                 if stream.stopped:
                     return
                 while len(encoding) >= MAX_ENCODING:
-                    sending = await self._send_encoded(stream, encoding, sending, True, 1)
+                    sending = await self._send_encoded(
+                        stream, encoding, sending, True, 1
+                    )
                     if stream.stopped:
                         return
                 stream.credits -= 1

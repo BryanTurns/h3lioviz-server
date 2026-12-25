@@ -535,7 +535,7 @@ class App(pv_protocols.ParaViewWebProtocol):
 
     def _remember(self, key, method, *args):
         """Keep the client's latest call of each kind (key), in call order;
-        every client call that changes the view goes through here"""
+        a change of the view's settings also ends a running frame stream"""
         self._changed()
         self._client_calls.pop(key, None)
         self._client_calls[key] = (method, args)
